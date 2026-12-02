@@ -81,10 +81,14 @@ class EOGMonitor(QMainWindow):
         self.zi = lfilter_zi(self.b, self.a)  # Initialize filter state
 
         self.eog_plot.setXRange(0, 5, padding=0)
-        if self.sampling_rate == 250:  
-            self.eog_plot.setYRange(0, 2**10,padding=0)  # for R3 & ensuring no extra spaces at end
-        elif self.sampling_rate == 500:  
-            self.eog_plot.setYRange(0, 2**14,padding=0)  # for R4 & ensuring no extra spaces at end
+        self.adc_resolution = 10 if self.sampling_rate == 250 else 14
+        try:
+            res_str = self.inlet.info().desc().child("resinfo").child_value("resolution")
+            if res_str:
+                self.adc_resolution = int(res_str)
+        except Exception:
+            pass
+        self.eog_plot.setYRange(0, 2 ** self.adc_resolution, padding=0)
 
         # Plot curves
         self.eog_curve = self.eog_plot.plot(self.time_data, self.eog_data, pen=pg.mkPen('b', width=1))

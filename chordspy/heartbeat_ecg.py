@@ -78,11 +78,15 @@ class ECGMonitor(QMainWindow):
         self.timer.timeout.connect(self.update_plot)
         self.timer.start(10)
 
-        # Set y-axis limits based on sampling rate
-        if self.sampling_rate == 250:  
-            self.plot_widget.setYRange(0, 2**10,padding=0)  # for R3 & ensuring no extra spaces at end
-        elif self.sampling_rate == 500:  
-            self.plot_widget.setYRange(0, 2**14,padding=0)  # for R4 & ensuring no extra spaces at end
+        # Set y-axis limits based on LSL ADC resolution metadata (or sampling rate fallback)
+        self.adc_resolution = 10 if self.sampling_rate == 250 else 14
+        try:
+            res_str = self.inlet.info().desc().child("resinfo").child_value("resolution")
+            if res_str:
+                self.adc_resolution = int(res_str)
+        except Exception:
+            pass
+        self.plot_widget.setYRange(0, 2 ** self.adc_resolution, padding=0)
 
         # Set fixed x-axis range
         self.plot_widget.setXRange(0, 10,padding=0)  # ensure no extra spaces
@@ -101,11 +105,8 @@ class ECGMonitor(QMainWindow):
             self.reset_zoom()
 
     def reset_zoom(self):
-        # Reset to default y-axis limits based on the sampling rate
-        if self.sampling_rate == 250:  
-            self.plot_widget.setYRange(0, 2**10, padding=0)
-        elif self.sampling_rate == 500:  
-            self.plot_widget.setYRange(0, 2**14, padding=0)
+        # Reset to default y-axis limits based on ADC resolution
+        self.plot_widget.setYRange(0, 2 ** self.adc_resolution, padding=0)
         self.plot_widget.setXRange(0, 10, padding=0)
 
     def update_plot(self):

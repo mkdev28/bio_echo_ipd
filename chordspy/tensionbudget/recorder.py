@@ -153,7 +153,7 @@ class TBRecorder:
             self._csv_file.write(
                 f"{c} Channel Map: {cmap}\n"
             )
-            unused = TBConfig.unused_channel_indices()
+            unused = TBConfig.unused_channel_indices(_nch)
             if unused:
                 self._csv_file.write(
                     f"{c} Unused/Floating Channels: {unused}\n"

@@ -122,6 +122,9 @@ class TensionBudgetApp(QMainWindow):
         self.offline_timestamps = None
         self.offline_idx = 0
         self.sampling_rate = self.cfg.TARGET_SAMPLING_RATE  # default 500 Hz
+        self.resolution_bits = self.cfg.TARGET_RESOLUTION_BITS
+        self.detected_board = self.cfg.TARGET_BOARD
+        self.channels_mode = "dual_boards"
         
         # Buffers: 10-second rolling window for live plotting (5000 samples @ 500 Hz)
         self.buffer_size = self.sampling_rate * 10
@@ -232,7 +235,7 @@ class TensionBudgetApp(QMainWindow):
         
         ctrl_layout.addWidget(QLabel("Data Source:"))
         self.source_combo = QComboBox()
-        self.source_combo.addItems(["Offline CSV Replay Mode", "Live LSL Stream (Uno R4)"])
+        self.source_combo.addItems(["Offline CSV Replay Mode", "Live LSL Stream (Uno R4 / ESP32-C3)"])
         self.source_combo.currentIndexChanged.connect(self.on_source_changed)
         ctrl_layout.addWidget(self.source_combo)
         
@@ -422,7 +425,7 @@ class TensionBudgetApp(QMainWindow):
             self.mode = "live"
             self.btn_load_csv.setEnabled(False)
             self.btn_start_stop.setText("Connect LSL Stream")
-            self.status_label.setText("Status: Live LSL mode selected. Make sure Uno R4 is plugged in & streaming.")
+            self.status_label.setText("Status: Live LSL mode selected. Make sure Uno R4 or ESP32-C3 is plugged in & streaming.")
 
     def on_load_csv(self):
         fname, _ = QFileDialog.getOpenFileName(self, "Select TensionBudget Raw CSV", "", "CSV Files (*.csv);;All Files (*)")
@@ -454,6 +457,9 @@ class TensionBudgetApp(QMainWindow):
                     avail.sort()
                     self.offline_data = {"left": data[avail[0]], "right": data[avail[1]]}
                     ch_info = f"(fallback: {avail[0]}=Left / {avail[1]}=Right)"
+                elif len(avail) == 1:
+                    self.offline_data = {"left": data[avail[0]], "right": data[avail[0]]}
+                    ch_info = f"(single-channel mirrored: {avail[0]})"
                 else:
                     raise ValueError(f"No usable channel columns found. Available keys: {list(data.keys())}")
 
@@ -508,11 +514,32 @@ class TensionBudgetApp(QMainWindow):
                     self.status_label.setText("Status: No LSL stream found.")
                     return
                 self.inlet = pylsl.StreamInlet(streams[0])
-                self.sampling_rate = int(self.inlet.info().nominal_srate()) or 500
+                info = self.inlet.info()
+                new_srate = int(info.nominal_srate()) or 500
+                if new_srate != self.sampling_rate:
+                    self.sampling_rate = new_srate
+                    self.buffer_size = self.sampling_rate * 10
+                    self.raw_left = np.zeros(self.buffer_size)
+                    self.raw_right = np.zeros(self.buffer_size)
+                    self.time_data = np.linspace(0, 10, self.buffer_size)
+                    self.b_band, self.a_band = butter(
+                        self.cfg.BANDPASS_ORDER,
+                        [self.cfg.BANDPASS_LOW_HZ / (0.5 * self.sampling_rate),
+                         self.cfg.BANDPASS_HIGH_HZ / (0.5 * self.sampling_rate)],
+                        btype="bandpass",
+                    )
+                    self.rms_window_size = int(self.cfg.RMS_WINDOW_MS * self.sampling_rate / 1000)
+                    self.calib_target_samples = self.sampling_rate * 5
+
+                self._apply_lsl_hardware_metadata(info)
                 self.stream_active = True
                 self.btn_start_stop.setText("Disconnect")
-                self.status_label.setText(f"Status: Connected to live LSL stream ({streams[0].name()} @ {self.sampling_rate} Hz)")
-                self._start_or_resume_logger("Live LSL")
+                self.status_label.setText(
+                    f"Status: Connected to {self.detected_board} ({streams[0].name()} @ {self.sampling_rate} Hz, {self.resolution_bits}-bit)"
+                )
+                self._start_or_resume_logger(
+                    f"Live LSL ({self.detected_board}, {self.resolution_bits}-bit, {self.channels_mode})"
+                )
             else:
                 if self.offline_data is None:
                     QMessageBox.warning(self, "No CSV Loaded", "Please select a raw CSV file first.")
@@ -544,6 +571,41 @@ class TensionBudgetApp(QMainWindow):
             else:
                 self.btn_start_stop.setText("Resume Replay")
                 self.status_label.setText("Status: Replay paused.")
+
+    def _apply_lsl_hardware_metadata(self, info):
+        """Read board, ADC resolution, and channel mode from LSL StreamInfo XML."""
+        res_bits = self.cfg.TARGET_RESOLUTION_BITS
+        board = self.cfg.TARGET_BOARD
+        ch_mode = "single_mirrored" if info.channel_count() == 1 else "dual_boards"
+        try:
+            desc = info.desc()
+            res_str = desc.child("resinfo").child_value("resolution")
+            if res_str:
+                res_bits = int(res_str)
+            hw_node = desc.child("hardware")
+            if not hw_node.empty():
+                b_val = hw_node.child_value("board")
+                m_val = hw_node.child_value("channels_mode")
+                if b_val:
+                    board = b_val
+                if m_val:
+                    ch_mode = m_val
+        except Exception:
+            pass
+
+        self.resolution_bits = res_bits
+        self.detected_board = board
+        self.channels_mode = ch_mode
+
+        y_lim = 150 if res_bits <= 12 else 300
+        self.plot_left.setYRange(-y_lim, y_lim)
+        self.plot_right.setYRange(-y_lim, y_lim)
+        if ch_mode == "single_mirrored":
+            self.plot_left.setTitle(f"Upper Trapezius ({board} Single-Ch) — Filtered (Blue) & RMS (Red)")
+            self.plot_right.setTitle(f"Upper Trapezius ({board} Mirrored) — Filtered (Blue) & RMS (Red)")
+        else:
+            self.plot_left.setTitle(f"Left Upper Trapezius ({board}) — Filtered (Blue) & RMS Envelope (Red)")
+            self.plot_right.setTitle(f"Right Upper Trapezius ({board}) — Filtered (Blue) & RMS Envelope (Red)")
 
     def _start_or_resume_logger(self, source_info):
         if self.local_logger is None or not self.local_logger.is_active:
@@ -616,6 +678,10 @@ class TensionBudgetApp(QMainWindow):
                     if len(s) > max(l_idx, r_idx):
                         chunk_l.append(s[l_idx])
                         chunk_r.append(s[r_idx])
+                    elif len(s) == 1:
+                        # Single-channel hardware (e.g. 1-sensor ESP32-C3): mirror to both sides
+                        chunk_l.append(s[0])
+                        chunk_r.append(s[0])
         else:
             # Offline replay: fetch next 10 samples per tick (20 ms at 500 Hz = 10 samples)
             end_idx = min(self.offline_idx + 10, len(self.offline_data["left"]))

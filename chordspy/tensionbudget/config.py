@@ -45,8 +45,40 @@ class TBConfig:
     TARGET_BOARD = "UNO-R4"
     TARGET_BAUD_RATE = 230400
     TARGET_SAMPLING_RATE = 500          # Hz
-    TARGET_RESOLUTION_BITS = 14         # ADC resolution for UNO-R4
-    TARGET_NUM_RAW_CHANNELS = 6         # Firmware always sends 6 channel slots
+    TARGET_RESOLUTION_BITS = 14         # ADC resolution for UNO-R4 (12 for ESP32-C3)
+    TARGET_NUM_RAW_CHANNELS = 6         # UNO-R4 sends 6 slots; ESP32-C3 sends 1+ channels
+
+    # Supported hardware board profiles for automatic acquisition & metadata tagging
+    BOARD_PROFILES = {
+        "UNO-R4": {
+            "baud_rate": 230400,
+            "sampling_rate": 500,
+            "resolution_bits": 14,
+            "num_raw_channels": 6,
+            "protocol": "chords_binary",
+        },
+        "ESP32-C3": {
+            "baud_rate": 230400,
+            "sampling_rate": 500,
+            "resolution_bits": 12,
+            "num_raw_channels": 1,
+            "protocol": "plain_text",
+        },
+        "ESP32C3": {
+            "baud_rate": 230400,
+            "sampling_rate": 500,
+            "resolution_bits": 12,
+            "num_raw_channels": 1,
+            "protocol": "plain_text",
+        },
+        "NPG-LITE": {
+            "baud_rate": 230400,
+            "sampling_rate": 500,
+            "resolution_bits": 12,
+            "num_raw_channels": 3,
+            "protocol": "chords_binary",
+        },
+    }
 
     # Channel mapping — which LSL stream indices carry real EMG signal.
     #
@@ -245,22 +277,30 @@ class TBConfig:
         return int(cls.MIN_GAP_DURATION_S * (1000 / cls.RMS_STEP_MS))
 
     @classmethod
-    def active_channel_indices(cls):
+    def get_board_profile(cls, board_name=None):
+        """Return hardware profile dict for the given board (defaults to TARGET_BOARD)."""
+        key = (board_name or cls.TARGET_BOARD).upper()
+        return cls.BOARD_PROFILES.get(key, cls.BOARD_PROFILES[cls.TARGET_BOARD]).copy()
+
+    @classmethod
+    def active_channel_indices(cls, num_channels=None):
         """
         Return the list of raw channel indices that carry real EMG data.
         If CHANNEL_MAP is None, returns all channel indices.
         """
+        total = num_channels if num_channels is not None else cls.TARGET_NUM_RAW_CHANNELS
         if cls.CHANNEL_MAP is None:
-            return list(range(cls.TARGET_NUM_RAW_CHANNELS))
-        return list(cls.CHANNEL_MAP.values())
+            return list(range(total))
+        return [idx for idx in cls.CHANNEL_MAP.values() if idx < total]
 
     @classmethod
-    def unused_channel_indices(cls):
+    def unused_channel_indices(cls, num_channels=None):
         """
         Return raw channel indices that are floating/unused.
         Empty list if CHANNEL_MAP is None (all channels treated as active).
         """
+        total = num_channels if num_channels is not None else cls.TARGET_NUM_RAW_CHANNELS
         if cls.CHANNEL_MAP is None:
             return []
         active = set(cls.CHANNEL_MAP.values())
-        return [i for i in range(cls.TARGET_NUM_RAW_CHANNELS) if i not in active]
+        return [i for i in range(total) if i not in active]

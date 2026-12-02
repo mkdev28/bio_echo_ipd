@@ -119,7 +119,7 @@ class TBSession:
             f"{c} Resolution: {self.resolution} bits",
             f"{c} Channels: {self.num_channels}",
             f"{c} Channel Map: {TBConfig.CHANNEL_MAP or 'not configured'}",
-            f"{c} Unused Channels: {TBConfig.unused_channel_indices() or 'none'}",
+            f"{c} Unused Channels: {TBConfig.unused_channel_indices(self.num_channels) or 'none'}",
             f"{c} Recording Start (UTC): {self.start_time_utc.isoformat()}",
             f"{c} Recording Start (Local): {self.start_time_local.isoformat()}",
         ]
@@ -181,7 +181,7 @@ class TBSession:
             "csv_filename": str(self.csv_filename) if self.csv_filename else None,
             "csv_schema": self.csv_column_headers(),
             "channel_map": TBConfig.CHANNEL_MAP,
-            "unused_channels": TBConfig.unused_channel_indices(),
+            "unused_channels": TBConfig.unused_channel_indices(self.num_channels),
             "calibration": self.calibration_data,
         }
 

@@ -642,11 +642,14 @@ class Connection:
             
         # Configure stream based on detected board
         self.num_channels = self.usb_connection.num_channels
-        board_config = self.usb_connection.supported_boards[self.usb_connection.board]
-        self.sampling_rate = board_config["sampling_rate"]
+        board_config = self.usb_connection.supported_boards.get(
+            self.usb_connection.board,
+            {"sampling_rate": 500, "resolution": 12},
+        )
+        self.sampling_rate = getattr(self.usb_connection, "sampling_rate", None) or board_config["sampling_rate"]
         
         # Get resolution from board config (with fallback to 12)
-        self.resolution = board_config.get("resolution", 12)
+        self.resolution = getattr(self.usb_connection, "resolution", None) or board_config.get("resolution", 12)
         
         # Initialize LSL stream
         self.setup_lsl(self.num_channels, self.sampling_rate)

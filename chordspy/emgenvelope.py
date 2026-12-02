@@ -82,13 +82,17 @@ class EMGMonitor(QMainWindow):
         self.emg_plot.setXRange(0, 10, padding=0)
         self.envelope_plot.setXRange(0, 10, padding=0)
 
-        # Set y-axis limits based on sampling rate for Filtered EMG
-        if self.sampling_rate == 250:  
-            self.emg_plot.setYRange(-((2**10)/2), ((2**10)/2), padding=0)  # for R3
-            self.envelope_plot.setYRange(0, ((2**10)/2), padding=0)  # for R3
-        elif self.sampling_rate == 500:  
-            self.emg_plot.setYRange(-((2**14)/2), ((2**14)/2), padding=0)  # for R4
-            self.envelope_plot.setYRange(0, ((2**14)/2), padding=0)  # for R4
+        # Set y-axis limits based on LSL ADC resolution metadata (or sampling rate fallback)
+        self.adc_resolution = 10 if self.sampling_rate == 250 else 14
+        try:
+            res_str = self.inlet.info().desc().child("resinfo").child_value("resolution")
+            if res_str:
+                self.adc_resolution = int(res_str)
+        except Exception:
+            pass
+        half_scale = (2 ** self.adc_resolution) / 2
+        self.emg_plot.setYRange(-half_scale, half_scale, padding=0)
+        self.envelope_plot.setYRange(0, half_scale, padding=0)
 
         # Plot curves for EMG data and envelope
         self.emg_curve = self.emg_plot.plot(self.time_data, self.emg_data, pen=pg.mkPen('b', width=1))

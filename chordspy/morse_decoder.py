@@ -194,6 +194,12 @@ class MorseCodeEOGSystem:
         
         # Detect ADC resolution from stream metadata or default to 12-bit
         self.adc_resolution = 12
+        try:
+            res_str = self.inlet.info().desc().child("resinfo").child_value("resolution")
+            if res_str:
+                self.adc_resolution = int(res_str)
+        except Exception:
+            pass
         self.adc_max = (2 ** self.adc_resolution) - 1
         self.adc_mid = self.adc_max / 2.0
         

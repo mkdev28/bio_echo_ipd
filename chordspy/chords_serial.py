@@ -8,6 +8,7 @@ boards with different sampling rates and channel configurations.
 # Importing necessary libraries
 import serial
 import time
+import re
 import numpy as np
 import serial.tools.list_ports
 import sys
@@ -54,7 +55,24 @@ class Chords_USB:
         "MEGA-2560-CLONE": {"sampling_rate": 250, "Num_channels": 16, "resolution": 10},
         "GIGA-R1": {"sampling_rate": 500, "Num_channels": 6, "resolution": 16},
         "NPG-LITE": {"sampling_rate": 500, "Num_channels": 3, "resolution": 12},
+        "ESP32-C3": {"sampling_rate": 500, "Num_channels": 1, "resolution": 12},
+        "ESP32C3": {"sampling_rate": 500, "Num_channels": 1, "resolution": 12},
     }
+
+    _NUMERIC_LINE_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[\s,;]+[+-]?\d+(?:\.\d+)?)*$")
+
+    @classmethod
+    def parse_plain_text_line(cls, line):
+        """Parse a plain-text/CSV serial line into a list of floats, or None if invalid."""
+        if not line:
+            return None
+        stripped = line.strip().rstrip(",;")
+        if not stripped or not cls._NUMERIC_LINE_RE.match(stripped):
+            return None
+        try:
+            return [float(tok) for tok in re.split(r"[\s,;]+", stripped) if tok]
+        except ValueError:
+            return None
 
     def __init__(self):
         """
@@ -67,6 +85,9 @@ class Chords_USB:
         self.num_channels = None      # Number of data channels for current board
         self.data = None              # Numpy array for storing channel data
         self.board = ""               # Detected board name
+        self.stream_format = "chords_binary"  # "chords_binary" or "plain_text"
+        self.sampling_rate = 500      # Active sampling rate in Hz
+        self.resolution = 14          # Active ADC resolution in bits
         self.streaming_active = False # Streaming state flag
         self.last_counter = None      # Last Arduino packet counter byte (0-255, for drop detection)
 
@@ -74,21 +95,33 @@ class Chords_USB:
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGINT, self.signal_handler)
 
+    def _detect_plain_text_stream(self):
+        """Check if incoming serial bytes represent a plain-text/CSV numeric EMG stream."""
+        sample_bytes = self.ser.read(max(getattr(self.ser, "in_waiting", 0), 128))
+        if not sample_bytes:
+            return None
+        if bytes([self.SYNC_BYTE1, self.SYNC_BYTE2]) in sample_bytes:
+            return None
+        text = sample_bytes.decode("utf-8", errors="ignore")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        # Drop potentially truncated first/last fragments when >2 lines exist
+        candidate_lines = lines[1:-1] if len(lines) >= 4 else lines
+        valid_rows = []
+        for ln in candidate_lines:
+            parsed = self.parse_plain_text_line(ln)
+            if parsed is not None:
+                valid_rows.append(parsed)
+        if len(valid_rows) >= 2:
+            # Use median/most common column count across valid lines
+            col_counts = [len(r) for r in valid_rows]
+            return max(set(col_counts), key=col_counts.count)
+        return None
+
     def connect_hardware(self, port, baudrate, timeout=1):
         """
         Attempt to connect to hardware at the specified port and baudrate.
-        Args:
-            port (str): Serial port to connect to (e.g., 'COM3' or '/dev/ttyUSB0')
-            baudrate (int): Baud rate for serial communication
-            timeout (float, optional): Serial timeout in seconds. Defaults to 1.
-        Returns:
-            bool: True if connection and board identification succeeded, False otherwise
-            
-        The method performs the following steps:
-        1. Establishes serial connection
-        2. Sends 'WHORU' command
-        3. Validates response against supported boards
-        4. Configures parameters based on detected board
+        Supports both Chords binary packet boards (e.g. UNO-R4) and plain-text/CSV
+        serial boards (e.g. ESP32-C3).
         """
         try:
             self.ser = serial.Serial(port, baudrate=baudrate, timeout=timeout)   # Initialize serial connection
@@ -96,22 +129,63 @@ class Chords_USB:
             response = None
 
             while retry_counter < self.retry_limit:   # Try to identify the board with retries
-                self.ser.write(b'WHORU\n')            # Send identification command
                 try:
-                    response = self.ser.readline().strip().decode()
+                    self.ser.write(b'WHORU\n')        # Send identification command
+                except Exception:
+                    pass
+                try:
+                    response = self.ser.readline().strip().decode(errors='ignore')
                 except UnicodeDecodeError:
                     response = None
 
                 if response in self.supported_boards:  # Board identified successfully
                     self.board = response
-                    print(f"{response} detected at {port} with baudrate {baudrate}")
-                    self.num_channels = self.supported_boards[self.board]["Num_channels"]
-                    sampling_rate = self.supported_boards[self.board]["sampling_rate"]
-                    self.packet_length = (2 * self.num_channels) + self.HEADER_LENGTH + 1    # Calculate expected packet length: 2 bytes per channel + header + end byte
-                    self.data = np.zeros((self.num_channels, 2000))    # Initialize data buffer with 2000 samples per channel
+                    board_cfg = self.supported_boards[self.board]
+                    self.num_channels = board_cfg["Num_channels"]
+                    self.sampling_rate = board_cfg["sampling_rate"]
+                    self.resolution = board_cfg.get("resolution", 12)
+                    if self.board in ("ESP32-C3", "ESP32C3"):
+                        # Check whether this ESP32-C3 firmware streams plain text or binary
+                        plain_cols = self._detect_plain_text_stream()
+                        if plain_cols:
+                            self.stream_format = "plain_text"
+                            self.num_channels = plain_cols
+                        else:
+                            self.stream_format = "chords_binary"
+                    else:
+                        self.stream_format = "chords_binary"
+                    self.packet_length = (2 * self.num_channels) + self.HEADER_LENGTH + 1
+                    self.data = np.zeros((self.num_channels, 2000))
+                    print(f"{self.board} detected at {port} with baudrate {baudrate} ({self.stream_format}, {self.num_channels} ch)")
+                    return True
+
+                # If WHORU response was already a numeric line (plain-text ESP32-C3 streaming without WHORU)
+                if self.parse_plain_text_line(response) is not None:
+                    plain_cols = self._detect_plain_text_stream() or len(self.parse_plain_text_line(response))
+                    self.board = "ESP32-C3"
+                    self.stream_format = "plain_text"
+                    self.num_channels = plain_cols
+                    self.sampling_rate = self.supported_boards["ESP32-C3"]["sampling_rate"]
+                    self.resolution = self.supported_boards["ESP32-C3"]["resolution"]
+                    self.packet_length = 0
+                    self.data = np.zeros((self.num_channels, 2000))
+                    print(f"ESP32-C3 (plain-text) detected at {port} with baudrate {baudrate} ({self.num_channels} ch)")
                     return True
 
                 retry_counter += 1
+
+            # Fallback probe for active plain-text/CSV ESP32-C3 stream
+            plain_cols = self._detect_plain_text_stream()
+            if plain_cols:
+                self.board = "ESP32-C3"
+                self.stream_format = "plain_text"
+                self.num_channels = plain_cols
+                self.sampling_rate = self.supported_boards["ESP32-C3"]["sampling_rate"]
+                self.resolution = self.supported_boards["ESP32-C3"]["resolution"]
+                self.packet_length = 0
+                self.data = np.zeros((self.num_channels, 2000))
+                print(f"ESP32-C3 (plain-text) detected at {port} with baudrate {baudrate} ({self.num_channels} ch)")
+                return True
 
             # Connection failed after retries
             self.ser.close()
@@ -172,32 +246,48 @@ class Chords_USB:
             self.buffer.extend(raw_data)
 
             # Process complete packets in the buffer
-            while len(self.buffer) >= self.packet_length:
-                sync_index = self.buffer.find(bytes([self.SYNC_BYTE1, self.SYNC_BYTE2]))   # Find synchronization bytes in buffer
-                if sync_index == -1:
-                    self.buffer.clear()    # No sync found, clear buffer
-                    continue
-
-                # Check if we have a complete packet
-                if len(self.buffer) >= sync_index + self.packet_length:
-                    packet = self.buffer[sync_index:sync_index + self.packet_length]
-                    # Validate packet structure
-                    if (packet[0] == self.SYNC_BYTE1 and packet[1] == self.SYNC_BYTE2 and packet[-1] == self.END_BYTE):
-                        self.last_counter = packet[2]     # Arduino's rolling counter (0-255)
-                        channel_data = []    # Extract channel data
-
-                        for ch in range(self.num_channels):
-                            # Combine high and low bytes for each channel
-                            high_byte = packet[2 * ch + self.HEADER_LENGTH]
-                            low_byte = packet[2 * ch + self.HEADER_LENGTH + 1]
-                            value = (high_byte << 8) | low_byte
-                            channel_data.append(float(value))
-
-                        self.data = np.roll(self.data, -1, axis=1)    # Update data buffer (rolling window)
-                        self.data[:, -1] = channel_data
-                        del self.buffer[:sync_index + self.packet_length]    # Remove processed packet from buffer
+            if self.stream_format == "plain_text":
+                while b'\n' in self.buffer:
+                    nl_idx = self.buffer.find(b'\n')
+                    raw_line = bytes(self.buffer[:nl_idx]).decode('utf-8', errors='ignore')
+                    del self.buffer[:nl_idx + 1]
+                    parsed = self.parse_plain_text_line(raw_line)
+                    if parsed is None:
+                        continue
+                    # Fit parsed values to expected channel count
+                    if len(parsed) >= self.num_channels:
+                        channel_data = parsed[:self.num_channels]
                     else:
-                        del self.buffer[:sync_index + 1]    # Invalid packet, skip the first sync byte
+                        channel_data = parsed + [0.0] * (self.num_channels - len(parsed))
+                    self.data = np.roll(self.data, -1, axis=1)
+                    self.data[:, -1] = channel_data
+            else:
+                while len(self.buffer) >= self.packet_length:
+                    sync_index = self.buffer.find(bytes([self.SYNC_BYTE1, self.SYNC_BYTE2]))   # Find synchronization bytes in buffer
+                    if sync_index == -1:
+                        self.buffer.clear()    # No sync found, clear buffer
+                        continue
+
+                    # Check if we have a complete packet
+                    if len(self.buffer) >= sync_index + self.packet_length:
+                        packet = self.buffer[sync_index:sync_index + self.packet_length]
+                        # Validate packet structure
+                        if (packet[0] == self.SYNC_BYTE1 and packet[1] == self.SYNC_BYTE2 and packet[-1] == self.END_BYTE):
+                            self.last_counter = packet[2]     # Arduino's rolling counter (0-255)
+                            channel_data = []    # Extract channel data
+
+                            for ch in range(self.num_channels):
+                                # Combine high and low bytes for each channel
+                                high_byte = packet[2 * ch + self.HEADER_LENGTH]
+                                low_byte = packet[2 * ch + self.HEADER_LENGTH + 1]
+                                value = (high_byte << 8) | low_byte
+                                channel_data.append(float(value))
+
+                            self.data = np.roll(self.data, -1, axis=1)    # Update data buffer (rolling window)
+                            self.data[:, -1] = channel_data
+                            del self.buffer[:sync_index + self.packet_length]    # Remove processed packet from buffer
+                        else:
+                            del self.buffer[:sync_index + 1]    # Invalid packet, skip the first sync byte
         except serial.SerialException:
             self.cleanup()
 

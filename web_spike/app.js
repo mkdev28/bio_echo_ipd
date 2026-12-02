@@ -7,6 +7,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const statusLabel = document.getElementById("status-label");
   const logTerminal = document.getElementById("log-terminal");
   
+  const btnConnectEsp32 = document.getElementById("btn-connect-esp32");
   const btnConnectLeft = document.getElementById("btn-connect-left");
   const btnConnectRight = document.getElementById("btn-connect-right");
   const btnSimulate = document.getElementById("btn-simulate-stream");
@@ -176,7 +177,12 @@ document.addEventListener("DOMContentLoaded", () => {
     const sliceWidth = canvas.width / buffer.length;
     let x = 0;
     const centerY = canvas.height / 2;
-    const scaleY = canvas.height / 8.0; // Vertical scale amplitude
+    let peak = 4.0;
+    for (let i = 0; i < buffer.length; i++) {
+      const a = Math.abs(buffer[i]);
+      if (a > peak) peak = a;
+    }
+    const scaleY = (canvas.height * 0.42) / peak; // Auto-scale cleanly for 12-bit/14-bit raw EMG or simulator
     
     for (let i = 0; i < buffer.length; i++) {
       const y = centerY - (buffer[i] * scaleY);
@@ -261,16 +267,22 @@ document.addEventListener("DOMContentLoaded", () => {
       }, 100);
       
     } else {
+      const wasSim = streamTimer !== null;
       isStreaming = false;
       clearInterval(streamTimer);
       streamTimer = null;
+      if (serialStreaming) {
+        stopAllSerialPorts();
+        logMessage("■ Hardware Web Serial Stream Stopped.");
+      } else if (wasSim) {
+        logMessage("■ Live Stream Stopped.");
+      }
       valStreamStatus.textContent = "STOPPED";
       valStreamStatus.style.color = "var(--text-muted)";
       btnSimulate.disabled = false;
       btnSimulate.classList.remove("btn-disabled");
       btnStop.disabled = true;
       btnStop.classList.add("btn-disabled");
-      logMessage("■ Live Stream Stopped.");
     }
   }
   
@@ -338,28 +350,198 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Web Serial Port Connection Gateways (Auto-Discovered Left & Right Interfaces)
-  async function connectSerialPort(channelName, targetBaudRate) {
+  // Web Serial Port Connection Gateways (Single ESP32-C3 or Dual Uno R4)
+  const activeSerialPorts = { left: null, right: null, single: null };
+  const serialSampleBuffers = { left: [], right: [] };
+  let serialStreaming = false;
+  let activeHardwareLabel = "Simulator";
+
+  function parsePlainTextSerialLine(line) {
+    const cleaned = line.trim().replace(/[,;]+$/, "");
+    if (!cleaned || !/^[+-]?\d+(?:\.\d+)?(?:[\s,;]+[+-]?\d+(?:\.\d+)?)*$/.test(cleaned)) {
+      return null;
+    }
+    return cleaned.split(/[\s,;]+/).map(Number).filter((v) => !Number.isNaN(v));
+  }
+
+  function dispatchSerialChunk(chunkL, chunkR) {
+    if (!isWorkerReady || chunkL.length === 0) return;
+    const n = Math.min(chunkL.length, chunkR.length);
+    const leftSlice = chunkL.slice(0, n);
+    const rightSlice = chunkR.slice(0, n);
+
+    for (let i = 0; i < n; i++) {
+      if (rawArchiveRows.length < 500000) {
+        const sIdx = totalSampleCount + i;
+        const t = sIdx / 500.0;
+        const epochIdx = Math.floor(sIdx / (500 * 300)) + 1;
+        rawArchiveRows.push(`${sIdx},${t.toFixed(4)},${epochIdx},${leftSlice[i].toFixed(2)},${rightSlice[i].toFixed(2)}`);
+      }
+    }
+    totalSampleCount += n;
+    packetCountL += n;
+    packetCountR += n;
+    valPacketsL.textContent = packetCountL.toLocaleString();
+    valPacketsR.textContent = packetCountR.toLocaleString();
+    if (valBufferedRaw) valBufferedRaw.textContent = rawArchiveRows.length.toLocaleString();
+
+    chunkIdCounter++;
+    worker.postMessage({
+      type: "process_chunk",
+      chunk_id: chunkIdCounter,
+      left_samples: leftSlice,
+      right_samples: rightSlice,
+      sample_rate: 500.0
+    });
+  }
+
+  async function readSerialLoop(port, role) {
+    const reader = port.readable.getReader();
+    activeSerialPorts[role] = { port, reader };
+    let byteBuf = [];
+    let textCarry = "";
+    let detectedFormat = role === "single" ? null : "binary";
+    const localL = [];
+    const localR = [];
+
+    try {
+      while (serialStreaming) {
+        const { value, done } = await reader.read();
+        if (done || !value) break;
+
+        for (let i = 0; i < value.length; i++) {
+          byteBuf.push(value[i]);
+        }
+
+        // Auto-detect binary Chords (0xC7 0x7C) vs plain-text CSV on single ESP32-C3
+        if (detectedFormat === null && byteBuf.length >= 16) {
+          let hasSync = false;
+          for (let i = 0; i < byteBuf.length - 1; i++) {
+            if (byteBuf[i] === 0xC7 && byteBuf[i + 1] === 0x7C) {
+              hasSync = true;
+              break;
+            }
+          }
+          detectedFormat = hasSync ? "binary" : "plain_text";
+          logMessage(`🔎 Auto-detected ${role.toUpperCase()} stream format: <strong>${detectedFormat}</strong>`);
+        }
+
+        if (detectedFormat === "plain_text") {
+          const chunkStr = new TextDecoder().decode(new Uint8Array(byteBuf));
+          byteBuf = [];
+          textCarry += chunkStr;
+          const lines = textCarry.split(/\r?\n/);
+          textCarry = lines.pop() || "";
+
+          for (const line of lines) {
+            const vals = parsePlainTextSerialLine(line);
+            if (!vals || vals.length === 0) continue;
+            const lVal = vals[0];
+            const rVal = vals.length >= 2 ? vals[1] : lVal; // Mirror 1-ch ESP32-C3
+            localL.push(lVal);
+            localR.push(rVal);
+          }
+
+          if (localL.length >= 25) {
+            dispatchSerialChunk(localL.splice(0, localL.length), localR.splice(0, localR.length));
+          }
+        } else {
+          // Chords binary packet format: 0xC7 0x7C counter + 6x2 bytes + end(0x01/0x0D/0x0A)
+          const PKT_LEN = 16;
+          const PIN_IDX = 2;
+          while (byteBuf.length >= PKT_LEN) {
+            let syncIdx = -1;
+            for (let i = 0; i < byteBuf.length - 1; i++) {
+              if (byteBuf[i] === 0xC7 && byteBuf[i + 1] === 0x7C) {
+                syncIdx = i;
+                break;
+              }
+            }
+            if (syncIdx === -1) {
+              byteBuf = [];
+              break;
+            }
+            if (byteBuf.length < syncIdx + PKT_LEN) break;
+            const endByte = byteBuf[syncIdx + PKT_LEN - 1];
+            if (endByte === 0x01 || endByte === 0x0D || endByte === 0x0A) {
+              const offset = syncIdx + 3 + 2 * PIN_IDX;
+              const val = (byteBuf[offset] << 8) | byteBuf[offset + 1];
+              byteBuf.splice(0, syncIdx + PKT_LEN);
+              if (role === "single") {
+                localL.push(val);
+                localR.push(val);
+              } else {
+                serialSampleBuffers[role].push(val);
+              }
+            } else {
+              byteBuf.splice(0, syncIdx + 1);
+            }
+          }
+
+          if (role === "single" && localL.length >= 25) {
+            dispatchSerialChunk(localL.splice(0, localL.length), localR.splice(0, localR.length));
+          } else if (role !== "single" && serialSampleBuffers.left.length >= 25 && serialSampleBuffers.right.length >= 25) {
+            const count = Math.min(serialSampleBuffers.left.length, serialSampleBuffers.right.length);
+            dispatchSerialChunk(
+              serialSampleBuffers.left.splice(0, count),
+              serialSampleBuffers.right.splice(0, count)
+            );
+          }
+        }
+      }
+    } catch (err) {
+      if (serialStreaming) {
+        logMessage(`❌ Serial read loop error (${role}): ${err.toString()}`);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
+    }
+  }
+
+  async function stopAllSerialPorts() {
+    serialStreaming = false;
+    for (const role of ["single", "left", "right"]) {
+      const entry = activeSerialPorts[role];
+      if (entry) {
+        try { await entry.reader.cancel(); } catch (_) {}
+        try { await entry.port.close(); } catch (_) {}
+        activeSerialPorts[role] = null;
+      }
+    }
+    serialSampleBuffers.left = [];
+    serialSampleBuffers.right = [];
+  }
+
+  async function connectSerialPort(channelName, targetBaudRate, role) {
     if (!("serial" in navigator)) {
       alert("Web Serial API is not natively enabled in this browser. Use Chrome/Edge or activate the built-in Live 500Hz Stream Emulator above!");
       logMessage(`⚠️ Web Serial API unavailable on this browser/environment for ${channelName} Gateway.`);
       return;
     }
-    
+
     try {
       logMessage(`🔍 Requesting hardware Web Serial port access for ${channelName} Gateway...`);
       const port = await navigator.serial.requestPort();
       await port.open({ baudRate: targetBaudRate });
-      
-      logMessage(`✅ Successfully bound ${channelName} Hardware Serial Port @ ${targetBaudRate} Baud!`);
-      // Start reading framing tokens 0xC7 0x7C in loop...
+
+      serialStreaming = true;
+      isStreaming = true;
+      activeHardwareLabel = role === "single" ? "Single ESP32-C3 (Web Serial)" : "Dual Uno R4 (Web Serial)";
+      valStreamStatus.textContent = role === "single" ? "ESP32-C3 LIVE (500HZ)" : "DUAL SERIAL LIVE";
+      valStreamStatus.style.color = "var(--neon-cyan)";
+      btnStop.disabled = false;
+      btnStop.classList.remove("btn-disabled");
+
+      logMessage(`✅ Bound ${channelName} Hardware Serial Port @ ${targetBaudRate} Baud!`);
+      readSerialLoop(port, role);
     } catch (err) {
       logMessage(`❌ Serial Port Link Aborted (${channelName}): ${err.toString()}`);
     }
   }
-  
-  btnConnectLeft.addEventListener("click", () => connectSerialPort("Left Trapezius", 230400));
-  btnConnectRight.addEventListener("click", () => connectSerialPort("Right Trapezius", 230400));
+
+  btnConnectEsp32?.addEventListener("click", () => connectSerialPort("Single ESP32-C3", 230400, "single"));
+  btnConnectLeft.addEventListener("click", () => connectSerialPort("Left Trapezius (Uno R4)", 230400, "left"));
+  btnConnectRight.addEventListener("click", () => connectSerialPort("Right Trapezius (Uno R4)", 230400, "right"));
 
   // Session Vault Browser Download Handlers
   function triggerBlobDownload(content, filename, mimeType) {
@@ -398,7 +580,7 @@ document.addEventListener("DOMContentLoaded", () => {
       session_id: timestamp,
       user_name: "Browser Wasm User",
       mode: isStreaming ? "web_serial_wasm" : "offline_simulation",
-      source_info: "Pyodide Wasm Dual Channel Bridge",
+      source_info: activeHardwareLabel || "Pyodide Wasm Bridge",
       start_time: new Date(now.getTime() - (totalSampleCount / 500) * 1000).toISOString(),
       end_time: now.toISOString(),
       status: "completed",
