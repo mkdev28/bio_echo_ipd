@@ -7,6 +7,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const statusLabel = document.getElementById("status-label");
   const logTerminal = document.getElementById("log-terminal");
   
+  const btnConnectBle = document.getElementById("btn-connect-ble");
   const btnConnectEsp32 = document.getElementById("btn-connect-esp32");
   const btnConnectLeft = document.getElementById("btn-connect-left");
   const btnConnectRight = document.getElementById("btn-connect-right");
@@ -274,6 +275,9 @@ document.addEventListener("DOMContentLoaded", () => {
       if (serialStreaming) {
         stopAllSerialPorts();
         logMessage("■ Hardware Web Serial Stream Stopped.");
+      } else if (bleActiveDevice) {
+        stopBleConnection();
+        logMessage("■ Bluetooth BLE Stream Stopped.");
       } else if (wasSim) {
         logMessage("■ Live Stream Stopped.");
       }
@@ -539,6 +543,115 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // Web Bluetooth (BLE) Gateway for Single Dual-Channel ESP32-C3
+  const BLE_SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+  const BLE_DATA_CHAR_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+  const BLE_CONTROL_CHAR_UUID = "0000ff01-0000-1000-8000-00805f9b34fb";
+  let bleActiveDevice = null;
+  let bleDataChar = null;
+  let bleCtrlChar = null;
+  let bleAccumL = [];
+  let bleAccumR = [];
+
+  function handleBleNotification(event) {
+    const dv = event.target.value;
+    const len = dv.byteLength;
+
+    if (len === 50 || len === 5) {
+      // Chords 2-ch: [counter(1B), left(2B BE), right(2B BE)]
+      for (let offset = 0; offset + 5 <= len; offset += 5) {
+        bleAccumL.push(dv.getInt16(offset + 1, false));
+        bleAccumR.push(dv.getInt16(offset + 3, false));
+      }
+    } else if (len === 70 || len === 7) {
+      // NPG-Lite 3-ch: [counter(1B), ch0(2B BE), ch1(2B BE), ...]
+      for (let offset = 0; offset + 7 <= len; offset += 7) {
+        bleAccumL.push(dv.getInt16(offset + 1, false));
+        bleAccumR.push(dv.getInt16(offset + 3, false));
+      }
+    } else if (len % 4 === 0 && len >= 4) {
+      // Raw 2-ch LE (TRAPEZIUS_EMG): [left(2B LE), right(2B LE)] x N
+      for (let offset = 0; offset + 4 <= len; offset += 4) {
+        bleAccumL.push(dv.getInt16(offset, true));
+        bleAccumR.push(dv.getInt16(offset + 2, true));
+      }
+    } else {
+      return;
+    }
+
+    if (bleAccumL.length >= 25) {
+      dispatchSerialChunk(bleAccumL.splice(0, bleAccumL.length), bleAccumR.splice(0, bleAccumR.length));
+    }
+  }
+
+  async function stopBleConnection() {
+    if (bleCtrlChar) {
+      try { await bleCtrlChar.writeValue(new TextEncoder().encode("STOP")); } catch (_) {}
+    }
+    if (bleDataChar) {
+      try { await bleDataChar.stopNotifications(); } catch (_) {}
+      bleDataChar.removeEventListener("characteristicvaluechanged", handleBleNotification);
+    }
+    if (bleActiveDevice && bleActiveDevice.gatt && bleActiveDevice.gatt.connected) {
+      try { bleActiveDevice.gatt.disconnect(); } catch (_) {}
+    }
+    bleActiveDevice = null;
+    bleDataChar = null;
+    bleCtrlChar = null;
+    bleAccumL = [];
+    bleAccumR = [];
+  }
+
+  async function connectBleEsp32() {
+    if (!("bluetooth" in navigator)) {
+      alert("Web Bluetooth API is not enabled in this browser. Use Chrome/Edge or use USB / Python LSL.");
+      logMessage("⚠️ Web Bluetooth API unavailable in this browser.");
+      return;
+    }
+
+    try {
+      logMessage("📡 Scanning for ESP32-C3 Bluetooth BLE device...");
+      const device = await navigator.bluetooth.requestDevice({
+        filters: [
+          { services: [BLE_SERVICE_UUID] },
+          { namePrefix: "TRAPEZIUS" },
+          { namePrefix: "TensionBudget" },
+          { namePrefix: "ESP32" },
+          { namePrefix: "NPG" }
+        ],
+        optionalServices: [BLE_SERVICE_UUID]
+      });
+
+      bleActiveDevice = device;
+      const server = await device.gatt.connect();
+      const service = await server.getPrimaryService(BLE_SERVICE_UUID);
+      bleDataChar = await service.getCharacteristic(BLE_DATA_CHAR_UUID);
+      try {
+        bleCtrlChar = await service.getCharacteristic(BLE_CONTROL_CHAR_UUID);
+      } catch (_) {
+        bleCtrlChar = null;
+      }
+
+      bleDataChar.addEventListener("characteristicvaluechanged", handleBleNotification);
+      await bleDataChar.startNotifications();
+      if (bleCtrlChar) {
+        try { await bleCtrlChar.writeValue(new TextEncoder().encode("START")); } catch (_) {}
+      }
+
+      isStreaming = true;
+      activeHardwareLabel = "Single ESP32-C3 (Bluetooth BLE 500Hz)";
+      valStreamStatus.textContent = "ESP32-C3 BLE (500HZ)";
+      valStreamStatus.style.color = "var(--neon-emerald)";
+      btnStop.disabled = false;
+      btnStop.classList.remove("btn-disabled");
+      logMessage(`✅ Connected to <strong>${device.name || "ESP32-C3"}</strong> via Bluetooth BLE (500 Hz 2-ch)!`);
+    } catch (err) {
+      logMessage(`❌ Bluetooth BLE Link Aborted: ${err.toString()}`);
+      await stopBleConnection();
+    }
+  }
+
+  btnConnectBle?.addEventListener("click", connectBleEsp32);
   btnConnectEsp32?.addEventListener("click", () => connectSerialPort("Single ESP32-C3", 230400, "single"));
   btnConnectLeft.addEventListener("click", () => connectSerialPort("Left Trapezius (Uno R4)", 230400, "left"));
   btnConnectRight.addEventListener("click", () => connectSerialPort("Right Trapezius (Uno R4)", 230400, "right"));

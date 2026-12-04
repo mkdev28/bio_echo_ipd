@@ -90,13 +90,19 @@ class _FakeOutlet:
 class TestTBConfigBoardProfiles:
     def test_esp32_c3_and_uno_r4_profiles(self):
         esp = TBConfig.get_board_profile("ESP32-C3")
+        esp_ble = TBConfig.get_board_profile("ESP32-C3-BLE")
         uno = TBConfig.get_board_profile("UNO-R4")
 
         assert esp["sampling_rate"] == 500
         assert esp["resolution_bits"] == 12
         assert esp["baud_rate"] == 230400
         assert esp["protocol"] == "plain_text"
-        assert esp["num_raw_channels"] == 1
+        assert esp["num_raw_channels"] == 2
+
+        assert esp_ble["sampling_rate"] == 500
+        assert esp_ble["resolution_bits"] == 12
+        assert esp_ble["protocol"] == "ble"
+        assert esp_ble["num_raw_channels"] == 2
 
         assert uno["sampling_rate"] == 500
         assert uno["resolution_bits"] == 14
@@ -203,6 +209,97 @@ class TestStartLslStreamESP32C3:
         assert outlet.samples == [[2048.0, 2048.0], [2100.0, 2100.0]]
         bridge.running = True
 
+    def test_single_board_reader_thread_dual_channel_csv_and_record(self, bridge, tmp_path):
+        class _StopAfterReadSerial(_FakeSerialStream):
+            def read(self, size=1):
+                data = super().read(size)
+                if not self._rx:
+                    bridge.running = False
+                return data
+
+        csv_out = tmp_path / "esp32_2ch.csv"
+        rec = bridge.DirectCSVRecorder(str(csv_out), board="ESP32-C3", protocol="plain_text", sampling_rate=500, resolution=12)
+        fake = _StopAfterReadSerial("COM4", rx_chunks=[b"1650,1420\r\n1710,1390\r\n"])
+        outlet = _FakeOutlet()
+        bridge.running = True
+        bridge.packet_counters = {"left": 0, "right": 0}
+        binfo = {"board": "ESP32-C3", "protocol": "plain_text", "packet_length": 0, "num_channels": 2}
+
+        bridge.single_board_reader_thread(fake, binfo, outlet, left_pin=0, right_pin=1, mirror=True, recorder=rec)
+        rec.close()
+        bridge.running = True
+
+        assert outlet.samples == [[1650.0, 1420.0], [1710.0, 1390.0]]
+        lines = csv_out.read_text(encoding="utf-8").splitlines()
+        assert any("Channel1,Channel2" in ln for ln in lines)
+        assert "1650.0" in lines[-2] and "1420.0" in lines[-2]
+        assert "1710.0" in lines[-1] and "1390.0" in lines[-1]
+
+
+class TestChordsBLEESP32C3:
+    def test_ble_unpacks_dual_channel_esp32c3_and_detects_drops(self):
+        mod = _load_module_from_path("real_chords_ble", "chordspy/chords_ble.py")
+        Chords_BLE = mod.Chords_BLE
+
+        assert Chords_BLE.is_supported_device(SimpleNamespace(name="TensionBudget-ESP32C3", metadata={}))
+        assert Chords_BLE.is_supported_device(SimpleNamespace(name="NPG-Lite", metadata={}))
+        assert Chords_BLE.is_supported_device(SimpleNamespace(name=None, metadata={"uuids": [Chords_BLE.SERVICE_UUID]}))
+
+        received = []
+        ble = Chords_BLE(sample_callback=lambda ch, cnt: received.append((ch, cnt)))
+
+        # Build a 10-sample ESP32-C3 BLE notification (50 bytes: counter + 2x int16 BE)
+        pkt = bytearray()
+        for i in range(10):
+            counter = i if i < 5 else i + 2  # Intentional 2-sample gap at index 5
+            left = 1500 + i * 10
+            right = 1800 - i * 5
+            pkt.append(counter)
+            pkt.extend(int(left).to_bytes(2, "big", signed=True))
+            pkt.extend(int(right).to_bytes(2, "big", signed=True))
+
+        ble.notification_handler(None, pkt)
+        assert ble.num_channels == 2
+        assert len(received) == 10
+        assert received[0] == ([1500.0, 1800.0], 0)
+        assert received[9] == ([1590.0, 1755.0], 11)
+        assert ble.total_missing_samples == 2
+
+    def test_ble_still_supports_3ch_npg_lite(self):
+        mod = _load_module_from_path("real_chords_ble_3ch", "chordspy/chords_ble.py")
+        Chords_BLE = mod.Chords_BLE
+
+        received = []
+        ble = Chords_BLE(sample_callback=lambda ch, cnt: received.append((ch, cnt)))
+        pkt = bytearray()
+        for i in range(10):
+            pkt.append(i)
+            pkt.extend((100 + i).to_bytes(2, "big", signed=True))
+            pkt.extend((200 + i).to_bytes(2, "big", signed=True))
+            pkt.extend((300 + i).to_bytes(2, "big", signed=True))
+
+        ble.notification_handler(None, pkt)
+        assert ble.num_channels == 3
+        assert len(received) == 10
+        assert received[0] == ([100.0, 200.0, 300.0], 0)
+
+    def test_ble_unpacks_trapezius_emg_20byte_little_endian_packet(self):
+        mod = _load_module_from_path("real_chords_ble_20b", "chordspy/chords_ble.py")
+        Chords_BLE = mod.Chords_BLE
+
+        assert Chords_BLE.is_supported_device(SimpleNamespace(name="TRAPEZIUS_EMG", metadata={}))
+
+        received = []
+        ble = Chords_BLE(sample_callback=lambda ch, cnt: received.append((ch, cnt)))
+        raw_20b = bytes.fromhex("EE073B03FC073B03F8073C03D9073C03AC073A03")
+
+        ble.notification_handler(None, raw_20b)
+        assert ble.packet_format == "raw_le_no_counter"
+        assert ble.num_channels == 2
+        assert len(received) == 5
+        assert received[0] == ([2030.0, 827.0], None)
+        assert received[4] == ([1964.0, 826.0], None)
+
 
 class TestChordsUSBPlainText:
     def test_chords_usb_supports_esp32c3_plain_text(self, monkeypatch):
@@ -278,3 +375,22 @@ class TestTensionBudgetAppSingleChannelSupport:
         win.update_loop()
         assert np.allclose(win.raw_left[-3:], [2048.0, 2060.0, 2072.0])
         assert np.allclose(win.raw_right[-3:], [2048.0, 2060.0, 2072.0])
+
+    def test_embedded_ble_direct_mode_drains_separate_channels(self):
+        try:
+            from PyQt5.QtWidgets import QApplication
+            from chordspy.tensionbudget_app import TensionBudgetApp
+        except ImportError as e:
+            pytest.skip(f"Skipping PyQt5 test: {e}")
+
+        _ = QApplication.instance() or QApplication([])
+        win = TensionBudgetApp()
+        win.mode = "live"
+        win.stream_active = True
+        win._direct_mode = "ble"
+        win._direct_samples.extend([(1578.0, 760.0), (1600.0, 790.0), (1620.0, 810.0)])
+
+        win.update_loop()
+        assert np.allclose(win.raw_left[-3:], [1578.0, 1600.0, 1620.0])
+        assert np.allclose(win.raw_right[-3:], [760.0, 790.0, 810.0])
+        assert len(win._direct_samples) == 0

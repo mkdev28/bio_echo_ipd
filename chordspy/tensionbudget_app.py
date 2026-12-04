@@ -16,6 +16,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 import time
 import json
 import math
+import asyncio
+import threading
+from collections import deque
 from pathlib import Path
 import numpy as np
 from scipy.signal import butter, filtfilt
@@ -125,6 +128,11 @@ class TensionBudgetApp(QMainWindow):
         self.resolution_bits = self.cfg.TARGET_RESOLUTION_BITS
         self.detected_board = self.cfg.TARGET_BOARD
         self.channels_mode = "dual_boards"
+        self._direct_mode = None          # None (LSL) or "ble" (embedded Chords_BLE)
+        self._direct_samples = deque(maxlen=4096)
+        self._embedded_ble_client = None
+        self._embedded_ble_thread = None
+        self._embedded_outlet = None
         
         # Buffers: 10-second rolling window for live plotting (5000 samples @ 500 Hz)
         self.buffer_size = self.sampling_rate * 10
@@ -235,7 +243,11 @@ class TensionBudgetApp(QMainWindow):
         
         ctrl_layout.addWidget(QLabel("Data Source:"))
         self.source_combo = QComboBox()
-        self.source_combo.addItems(["Offline CSV Replay Mode", "Live LSL Stream (Uno R4 / ESP32-C3)"])
+        self.source_combo.addItems([
+            "Offline CSV Replay Mode",
+            "Live Stream (Auto LSL / ESP32-C3 BLE / USB)",
+            "Direct Bluetooth BLE (ESP32-C3)",
+        ])
         self.source_combo.currentIndexChanged.connect(self.on_source_changed)
         ctrl_layout.addWidget(self.source_combo)
         
@@ -421,11 +433,16 @@ class TensionBudgetApp(QMainWindow):
             self.btn_load_csv.setEnabled(True)
             self.btn_start_stop.setText("Start Replay")
             self.status_label.setText("Status: Offline mode selected. Choose a CSV file.")
+        elif index == 2:
+            self.mode = "live"
+            self.btn_load_csv.setEnabled(False)
+            self.btn_start_stop.setText("Connect Bluetooth BLE")
+            self.status_label.setText("Status: Direct BLE mode selected. Power on ESP32-C3 (close BLE Explorer).")
         else:
             self.mode = "live"
             self.btn_load_csv.setEnabled(False)
             self.btn_start_stop.setText("Connect LSL Stream")
-            self.status_label.setText("Status: Live LSL mode selected. Make sure Uno R4 or ESP32-C3 is plugged in & streaming.")
+            self.status_label.setText("Status: Live mode selected (auto-detects LSL or ESP32-C3 BLE).")
 
     def on_load_csv(self):
         fname, _ = QFileDialog.getOpenFileName(self, "Select TensionBudget Raw CSV", "", "CSV Files (*.csv);;All Files (*)")
@@ -502,44 +519,37 @@ class TensionBudgetApp(QMainWindow):
                     return
             # ─────────────────────────────────────────────────────────────────
             if self.mode == "live":
-                if pylsl is None:
-                    QMessageBox.warning(self, "LSL Unavailable", "pylsl module is not installed. Switching to Offline mode.")
-                    self.source_combo.setCurrentIndex(0)
-                    return
-                self.status_label.setText("Status: Searching for available LSL streams...")
-                QApplication.processEvents()
-                streams = pylsl.resolve_streams()
-                if not streams:
-                    QMessageBox.warning(self, "Stream Not Found", "No active LSL streams detected. Ensure Connection/USB streaming is started.")
-                    self.status_label.setText("Status: No LSL stream found.")
-                    return
-                self.inlet = pylsl.StreamInlet(streams[0])
-                info = self.inlet.info()
-                new_srate = int(info.nominal_srate()) or 500
-                if new_srate != self.sampling_rate:
-                    self.sampling_rate = new_srate
-                    self.buffer_size = self.sampling_rate * 10
-                    self.raw_left = np.zeros(self.buffer_size)
-                    self.raw_right = np.zeros(self.buffer_size)
-                    self.time_data = np.linspace(0, 10, self.buffer_size)
-                    self.b_band, self.a_band = butter(
-                        self.cfg.BANDPASS_ORDER,
-                        [self.cfg.BANDPASS_LOW_HZ / (0.5 * self.sampling_rate),
-                         self.cfg.BANDPASS_HIGH_HZ / (0.5 * self.sampling_rate)],
-                        btype="bandpass",
-                    )
-                    self.rms_window_size = int(self.cfg.RMS_WINDOW_MS * self.sampling_rate / 1000)
-                    self.calib_target_samples = self.sampling_rate * 5
+                use_direct_ble_only = self.source_combo.currentIndex() == 2
+                streams = []
+                if not use_direct_ble_only and pylsl is not None:
+                    self.status_label.setText("Status: Searching for available LSL streams...")
+                    QApplication.processEvents()
+                    streams = pylsl.resolve_streams()
 
-                self._apply_lsl_hardware_metadata(info)
-                self.stream_active = True
-                self.btn_start_stop.setText("Disconnect")
-                self.status_label.setText(
-                    f"Status: Connected to {self.detected_board} ({streams[0].name()} @ {self.sampling_rate} Hz, {self.resolution_bits}-bit)"
-                )
-                self._start_or_resume_logger(
-                    f"Live LSL ({self.detected_board}, {self.resolution_bits}-bit, {self.channels_mode})"
-                )
+                if streams:
+                    self._connect_lsl_stream(streams[0])
+                else:
+                    # Auto-connect directly via Bluetooth BLE (ESP32-C3 / TRAPEZIUS_EMG)
+                    ok, err_msg = self._connect_embedded_ble()
+                    if not ok:
+                        # If user clicked Direct BLE while start_lsl_stream.py is already streaming over LSL, use that LSL stream
+                        if use_direct_ble_only and pylsl is not None:
+                            fallback_streams = pylsl.resolve_streams()
+                            if fallback_streams:
+                                self._connect_lsl_stream(fallback_streams[0])
+                                return
+                        QMessageBox.warning(
+                            self,
+                            "Device / Stream Not Found",
+                            f"No active LSL stream or ESP32-C3 Bluetooth BLE device could be connected.\n\n"
+                            f"Details: {err_msg}\n\n"
+                            "Troubleshooting:\n"
+                            "• Make sure the ESP32-C3 is powered on and advertising BLE.\n"
+                            "• Close Bluetooth LE Explorer if it is still connected to the board.\n"
+                            "• If start_lsl_stream.py is already running in Terminal 1, use 'Live Stream (Auto LSL / ...)'."
+                        )
+                        self.status_label.setText("Status: No LSL stream or BLE device found.")
+                        return
             else:
                 if self.offline_data is None:
                     QMessageBox.warning(self, "No CSV Loaded", "Please select a raw CSV file first.")
@@ -551,8 +561,9 @@ class TensionBudgetApp(QMainWindow):
         else:
             self.stream_active = False
             self.inlet = None
+            self._stop_embedded_hardware()
             if self.mode == "live":
-                self.btn_start_stop.setText("Connect LSL Stream")
+                self.btn_start_stop.setText("Connect Bluetooth BLE" if self.source_combo.currentIndex() == 2 else "Connect LSL Stream")
                 self.status_label.setText("Status: Disconnected.")
                 if self.local_logger and self.local_logger.is_active:
                     # Prompt for final strain rating on disconnect before completing session
@@ -571,6 +582,172 @@ class TensionBudgetApp(QMainWindow):
             else:
                 self.btn_start_stop.setText("Resume Replay")
                 self.status_label.setText("Status: Replay paused.")
+
+    def _connect_lsl_stream(self, stream_info):
+        """Attach to an existing LSL StreamInfo and start monitoring/logging."""
+        self._direct_mode = None
+        self.inlet = pylsl.StreamInlet(stream_info)
+        info = self.inlet.info()
+        new_srate = int(info.nominal_srate()) or 500
+        if new_srate != self.sampling_rate:
+            self._reconfigure_sampling_rate(new_srate)
+
+        self._apply_lsl_hardware_metadata(info)
+        self.stream_active = True
+        self.btn_start_stop.setText("Disconnect")
+        self.status_label.setText(
+            f"Status: Connected to {self.detected_board} ({stream_info.name()} @ {self.sampling_rate} Hz, {self.resolution_bits}-bit)"
+        )
+        self._start_or_resume_logger(
+            f"Live LSL ({self.detected_board}, {self.resolution_bits}-bit, {self.channels_mode})"
+        )
+
+    def _reconfigure_sampling_rate(self, new_srate: int):
+        """Recompute buffers and filters when live stream sampling rate changes."""
+        self.sampling_rate = new_srate
+        self.buffer_size = self.sampling_rate * 10
+        self.raw_left = np.zeros(self.buffer_size)
+        self.raw_right = np.zeros(self.buffer_size)
+        self.time_data = np.linspace(0, 10, self.buffer_size)
+        self.b_band, self.a_band = butter(
+            self.cfg.BANDPASS_ORDER,
+            [self.cfg.BANDPASS_LOW_HZ / (0.5 * self.sampling_rate),
+             self.cfg.BANDPASS_HIGH_HZ / (0.5 * self.sampling_rate)],
+            btype="bandpass",
+        )
+        self.rms_window_size = int(self.cfg.RMS_WINDOW_MS * self.sampling_rate / 1000)
+        self.calib_target_samples = self.sampling_rate * 5
+
+    def _connect_embedded_ble(self):
+        """Scan for and connect directly to ESP32-C3 / TRAPEZIUS_EMG over Bluetooth BLE."""
+        try:
+            from chordspy.chords_ble import Chords_BLE
+        except Exception as e:
+            return False, f"BLE module unavailable: {e}"
+
+        self.status_label.setText("Status: Scanning for ESP32-C3 Bluetooth BLE device...")
+        QApplication.processEvents()
+
+        scan_state = {"devices": [], "error": None, "done": False}
+
+        def _scan_worker():
+            try:
+                scan_state["devices"] = Chords_BLE.scan_devices_sync(timeout=4.0)
+            except Exception as exc:
+                scan_state["error"] = exc
+            finally:
+                scan_state["done"] = True
+
+        scan_thread = threading.Thread(target=_scan_worker, daemon=True)
+        scan_thread.start()
+        while not scan_state["done"]:
+            QApplication.processEvents()
+            time.sleep(0.05)
+
+        if scan_state["error"] is not None:
+            return False, f"BLE scan failed ({scan_state['error']}). Is Windows Bluetooth turned on?"
+
+        devices = scan_state["devices"]
+
+        if not devices:
+            return False, "No TRAPEZIUS_EMG / ESP32-C3 / NPG BLE device found during scan."
+
+        chosen = next(
+            (d for d in devices if d.name and any(k in d.name.upper() for k in ("TRAPEZIUS", "TENSIONBUDGET", "ESP32", "TB-"))),
+            devices[0],
+        )
+        dev_label = f"{chosen.name or 'ESP32-C3'} ({chosen.address})"
+        self.status_label.setText(f"Status: Connecting via BLE to {dev_label}...")
+        QApplication.processEvents()
+
+        self._direct_samples.clear()
+        self._embedded_outlet = None
+        if pylsl is not None:
+            try:
+                out_info = pylsl.StreamInfo(
+                    name="Chords-Python",
+                    type="EMG_Bilateral",
+                    channel_count=2,
+                    nominal_srate=500,
+                    channel_format="float32",
+                    source_id="esp32_c3_ble_app",
+                )
+                desc = out_info.desc()
+                desc.append_child("resinfo").append_child_value("resolution", "12")
+                hw = desc.append_child("hardware")
+                hw.append_child_value("board", "ESP32-C3")
+                hw.append_child_value("protocol", "ble")
+                hw.append_child_value("channels_mode", "single_dual_ch")
+                self._embedded_outlet = pylsl.StreamOutlet(out_info)
+            except Exception:
+                self._embedded_outlet = None
+
+        def _on_ble_sample(channels, _counter):
+            if not channels:
+                return
+            l_val = float(channels[0])
+            r_val = float(channels[1]) if len(channels) >= 2 else l_val
+            self._direct_samples.append((l_val, r_val))
+            if self._embedded_outlet is not None:
+                try:
+                    self._embedded_outlet.push_sample([l_val, r_val])
+                except Exception:
+                    pass
+
+        ble_client = Chords_BLE(sample_callback=_on_ble_sample)
+        ble_thread = threading.Thread(target=ble_client.connect, args=(chosen.address,), daemon=True)
+        ble_thread.start()
+
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            if ble_client.connection_event.is_set():
+                break
+            if not ble_thread.is_alive():
+                break
+            QApplication.processEvents()
+            time.sleep(0.05)
+
+        if not ble_client.connection_event.is_set():
+            err = ble_client.last_error or "BLE connection timed out."
+            ble_client.stop()
+            ble_thread.join(timeout=1.5)
+            self._embedded_outlet = None
+            return False, err
+
+        self._embedded_ble_client = ble_client
+        self._embedded_ble_thread = ble_thread
+        self._direct_mode = "ble"
+        if self.sampling_rate != 500:
+            self._reconfigure_sampling_rate(500)
+
+        self.resolution_bits = 12
+        self.detected_board = chosen.name or "ESP32-C3"
+        self.channels_mode = "single_dual_ch"
+        self.plot_left.setYRange(-150, 150)
+        self.plot_right.setYRange(-150, 150)
+        self.plot_left.setTitle(f"Left Upper Trapezius ({self.detected_board} BLE Ch 0) — Filtered (Blue) & RMS (Red)")
+        self.plot_right.setTitle(f"Right Upper Trapezius ({self.detected_board} BLE Ch 1) — Filtered (Blue) & RMS (Red)")
+
+        self.stream_active = True
+        self.btn_start_stop.setText("Disconnect")
+        self.status_label.setText(f"Status: Connected via BLE to {dev_label} @ 500 Hz, 12-bit")
+        self._start_or_resume_logger(f"Live BLE ({self.detected_board}, 12-bit, single_dual_ch)")
+        return True, ""
+
+    def _stop_embedded_hardware(self):
+        """Cleanly close any embedded BLE connection started by TensionBudgetApp."""
+        self._direct_mode = None
+        if self._embedded_ble_client is not None:
+            try:
+                self._embedded_ble_client.stop()
+            except Exception:
+                pass
+        if self._embedded_ble_thread is not None and self._embedded_ble_thread.is_alive():
+            self._embedded_ble_thread.join(timeout=2.0)
+        self._embedded_ble_client = None
+        self._embedded_ble_thread = None
+        self._embedded_outlet = None
+        self._direct_samples.clear()
 
     def _apply_lsl_hardware_metadata(self, info):
         """Read board, ADC resolution, and channel mode from LSL StreamInfo XML."""
@@ -603,6 +780,9 @@ class TensionBudgetApp(QMainWindow):
         if ch_mode == "single_mirrored":
             self.plot_left.setTitle(f"Upper Trapezius ({board} Single-Ch) — Filtered (Blue) & RMS (Red)")
             self.plot_right.setTitle(f"Upper Trapezius ({board} Mirrored) — Filtered (Blue) & RMS (Red)")
+        elif ch_mode == "single_dual_ch":
+            self.plot_left.setTitle(f"Left Upper Trapezius ({board} Ch 0 / GPIO0) — Filtered (Blue) & RMS (Red)")
+            self.plot_right.setTitle(f"Right Upper Trapezius ({board} Ch 1 / GPIO1) — Filtered (Blue) & RMS (Red)")
         else:
             self.plot_left.setTitle(f"Left Upper Trapezius ({board}) — Filtered (Blue) & RMS Envelope (Red)")
             self.plot_right.setTitle(f"Right Upper Trapezius ({board}) — Filtered (Blue) & RMS Envelope (Red)")
@@ -668,20 +848,26 @@ class TensionBudgetApp(QMainWindow):
         chunk_l = []
         chunk_r = []
         
-        # 1. Acquire sample chunk (up to 25 samples per 20ms tick at 500 Hz)
+        # 1. Acquire sample chunk (drain up to 256 samples per tick to preserve 500 Hz fidelity)
         if self.mode == "live":
-            samples, _ = self.inlet.pull_chunk(timeout=0.0, max_samples=40)
-            if samples:
-                l_idx = self.channel_map["left"]
-                r_idx = self.channel_map["right"]
-                for s in samples:
-                    if len(s) > max(l_idx, r_idx):
-                        chunk_l.append(s[l_idx])
-                        chunk_r.append(s[r_idx])
-                    elif len(s) == 1:
-                        # Single-channel hardware (e.g. 1-sensor ESP32-C3): mirror to both sides
-                        chunk_l.append(s[0])
-                        chunk_r.append(s[0])
+            if self._direct_mode == "ble":
+                for _ in range(min(256, len(self._direct_samples))):
+                    l_val, r_val = self._direct_samples.popleft()
+                    chunk_l.append(l_val)
+                    chunk_r.append(r_val)
+            elif self.inlet is not None:
+                samples, _ = self.inlet.pull_chunk(timeout=0.0, max_samples=256)
+                if samples:
+                    l_idx = self.channel_map["left"]
+                    r_idx = self.channel_map["right"]
+                    for s in samples:
+                        if len(s) > max(l_idx, r_idx):
+                            chunk_l.append(s[l_idx])
+                            chunk_r.append(s[r_idx])
+                        elif len(s) == 1:
+                            # Single-channel hardware (e.g. 1-sensor ESP32-C3): mirror to both sides
+                            chunk_l.append(s[0])
+                            chunk_r.append(s[0])
         else:
             # Offline replay: fetch next 10 samples per tick (20 ms at 500 Hz = 10 samples)
             end_idx = min(self.offline_idx + 10, len(self.offline_data["left"]))
@@ -974,8 +1160,10 @@ class TensionBudgetApp(QMainWindow):
         # Ensure clean disconnection, final Borg rating prompt, and Supabase sync if window is closed during streaming
         if self.stream_active:
             self.on_toggle_stream()
-        elif self.local_logger and self.local_logger.is_active:
-            self.local_logger.end_session(password=getattr(self, "_session_password", None))
+        else:
+            self._stop_embedded_hardware()
+            if self.local_logger and self.local_logger.is_active:
+                self.local_logger.end_session(password=getattr(self, "_session_password", None))
         super().closeEvent(event)
 
 

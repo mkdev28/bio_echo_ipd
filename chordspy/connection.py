@@ -502,62 +502,59 @@ class Connection:
 
     def connect_ble(self, device_address=None):
         """
-        Establishes and manages a Bluetooth Low Energy (BLE) connection with a device.
-        The method handles the complete BLE lifecycle including:
-        - Device discovery and selection (if no address provided)
-        - Connection establishment
-        - Data stream configuration
-        - Real-time data processing pipeline
-        Args:
-            device_address (str, optional): MAC address in "XX:XX:XX:XX:XX:XX" format. If None, initiates interactive device selection.
-        Returns:
-            bool: True if connection succeeds, False on failure
-        Workflow: Initialize BLE handler instance -> Configure custom data notification handler -> Establish connection (direct or interactive) -> Set up data processing pipeline -> Maintain connection until termination.
+        Establishes and manages a Bluetooth Low Energy (BLE) connection with an
+        NPG-Lite (3-ch) or TensionBudget ESP32-C3 (2-ch) device.
         """
-        # Initialize BLE protocol handler
         self.ble_connection = Chords_BLE()
-        original_notification_handler = self.ble_connection.notification_handler
 
-        def notification_handler(sender, data):
-            if len(data) == self.ble_connection.NEW_PACKET_LEN:
-                if not self.lsl_connection:
-                    self.setup_lsl(num_channels=3, sampling_rate=500)
-                
-                original_notification_handler(sender, data)
-                
-                for i in range(0, self.ble_connection.NEW_PACKET_LEN, self.ble_connection.SINGLE_SAMPLE_LEN):
-                    sample_data = data[i:i+self.ble_connection.SINGLE_SAMPLE_LEN]
-                    if len(sample_data) == self.ble_connection.SINGLE_SAMPLE_LEN:
-                        channels = [
-                            int.from_bytes(sample_data[i:i + 2], byteorder='big', signed=True)
-                            for i in range(1, len(sample_data), 2)
-                        ]
-                        self.last_sample = channels
-                        self.ble_samples_received += 1
-                
-                        if self.lsl_connection:             # Push to LSL
-                            self.lsl_connection.push_sample(channels)
-                        if self.recording_active:
-                            self.log_to_csv(channels)
-            
-        self.ble_connection.notification_handler = notification_handler
-        
+        def on_ble_sample(channels, sample_counter):
+            if not self.lsl_connection:
+                self.resolution = 12
+                self.setup_lsl(num_channels=len(channels), sampling_rate=500)
+
+            sample_time = local_clock()
+            self.last_sample = channels
+            self.ble_samples_received += 1
+
+            if self.lsl_connection:
+                self.lsl_connection.push_sample(channels, timestamp=sample_time)
+            self.update_sample_rate()
+            if self.recording_active:
+                self.log_to_csv(channels)
+
+            for cb in self.sample_callbacks:
+                try:
+                    cb(channels, sample_time, sample_counter)
+                except Exception as cb_err:
+                    print(f"Sample callback error: {cb_err}")
+
+        self.ble_connection.sample_callback = on_ble_sample
+
         try:
-            if device_address:
-                print(f"Connecting to BLE device: {device_address}")
-                self.ble_connection.connect(device_address)
-            else:
+            if not device_address:
                 selected_device = asyncio.run(self.get_ble_device())
                 if not selected_device:
                     return False
-                print(f"Connecting to BLE device: {selected_device.name}")
-                self.ble_connection.connect(selected_device.address)
+                device_address = selected_device.address
+                print(f"Connecting to BLE device: {selected_device.name} ({device_address})")
+            else:
+                print(f"Connecting to BLE device: {device_address}")
 
             self.running = True
-            self.ble_thread = threading.Thread(target=self.ble_data_handler)
-            self.ble_thread.daemon = True
+            self.ble_thread = threading.Thread(
+                target=self.ble_connection.connect,
+                args=(device_address,),
+                daemon=True,
+            )
             self.ble_thread.start()
-            threading.Thread(target=self.lsl_rate_checker, daemon=True).start()    # Start independent rate monitoring
+
+            if not self.ble_connection.connection_event.wait(timeout=15.0):
+                print("Timed out waiting for BLE connection.")
+                self.ble_connection.stop()
+                self.running = False
+                return False
+
+            threading.Thread(target=self.lsl_rate_checker, daemon=True).start()
             return True
         except Exception as e:
             print(f"BLE connection failed: {str(e)}")

@@ -116,9 +116,10 @@ async def scan_ble_devices():
     """
     global ble_devices
     try:
-        devices = await BleakScanner.discover(timeout=5)
-        ble_devices = [{'name': d.name or 'Unknown', 'address': d.address} 
-                      for d in devices if d.name and d.name.startswith(('NPG', 'npg'))]
+        from chordspy.chords_ble import Chords_BLE
+        discovered = await BleakScanner.discover(timeout=5, return_adv=True)
+        ble_devices = [{'name': d.name or adv.local_name or 'Unknown', 'address': d.address}
+                      for d, adv in discovered.values() if Chords_BLE.is_supported_device(d, adv_data=adv)]
         return jsonify({'status': 'success', 'devices': ble_devices})
     except Exception as e:
         logging.error(f"BLE scan error: {str(e)}")

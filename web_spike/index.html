@@ -27,9 +27,10 @@
         <span class="badge badge-cyan">500 Hz USB Stream</span>
       </div>
       <p style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 1.2rem; line-height: 1.5;">
-        Connect a <strong>single ESP32-C3</strong> (plain-text/CSV or binary @ 230400 baud) or <strong>dual Arduino Uno R4</strong> boards via browser Web Serial, or activate the built-in 500 Hz emulator.
+        Connect a <strong>single dual-channel ESP32-C3</strong> via USB Serial or Bluetooth Low Energy (BLE antenna patch), or <strong>dual Arduino Uno R4</strong> boards via browser Web Serial, or activate the built-in 500 Hz emulator.
       </p>
       <div class="button-group">
+        <button id="btn-connect-ble" class="btn-neon btn-emerald">📡 Link ESP32-C3 (Bluetooth BLE)</button>
         <button id="btn-connect-esp32" class="btn-neon btn-purple">🔌 Link Single ESP32-C3 (USB)</button>
         <button id="btn-connect-left" class="btn-neon btn-cyan">🔌 Link Left Uno R4</button>
         <button id="btn-connect-right" class="btn-neon btn-cyan">🔌 Link Right Uno R4</button>

@@ -1,28 +1,33 @@
 """
-start_lsl_stream.py — Unified USB-to-LSL Bridge for TensionBudget
-=================================================================
-Supports BOTH hardware setups automatically over USB Serial:
-  1. Single ESP32-C3 board (500 Hz, 12-bit ADC, 230400 baud):
-       - Plain-text / CSV serial lines (e.g. `2048\\n` or `2048,1950\\n`)
-       - OR Chords binary packet protocol (0xC7 0x7C ... 0x01)
-       - Single-channel sensor input is mirrored to LSL Channel 0 & Channel 1
-         so all bilateral TensionBudget pipelines, calibration, and scoring
-         work identically without false asymmetry penalties.
-       - Multi-column CSV / multi-channel packets map configurable indices to
-         Left (Ch 0) and Right (Ch 1).
-  2. Dual Arduino Uno R4 boards (500 Hz, 14-bit ADC, 230400 baud):
-       - Left Arduino (e.g. COM6, Pin A2 / slot index 2)  -> LSL Channel 0
-       - Right Arduino (e.g. COM7, Pin A2 / slot index 2) -> LSL Channel 1
+start_lsl_stream.py — Unified USB & BLE Bridge for TensionBudget
+================================================================
+Supports ALL three hardware setups and streams a synchronized 2-channel 500 Hz
+bilateral EMG stream over Lab Streaming Layer (`Chords-Python`, `EMG_Bilateral`):
 
-Broadcasts a synchronized 2-channel 500 Hz LSL stream (`Chords-Python`, type `EMG_Bilateral`).
+  1. Single ESP32-C3 over USB Serial (500 Hz, 12-bit, 230400 baud):
+       - Dual-channel CSV (`left,right\\n` from GPIO0 & GPIO1) -> Ch 0 = Left, Ch 1 = Right
+       - Single-channel CSV (`val\\n`) -> mirrored unless `--no-mirror`
+       - Or Chords binary packet protocol (`0xC7 0x7C ... 0x01`)
+  2. Single ESP32-C3 over Bluetooth Low Energy (BLE, 500 Hz, 12-bit):
+       - Connects via the ESP32-C3 onboard Bluetooth antenna (`TensionBudget-ESP32C3`)
+       - Unpacks 10x 2-channel samples per GATT notification (50 Hz packets = 500 Hz)
+  3. Dual Arduino Uno R4 over USB Serial (500 Hz, 14-bit, 230400 baud):
+       - Left Arduino (Pin A2) -> Ch 0, Right Arduino (Pin A2) -> Ch 1
+
+Optional `--record` writes raw 500 Hz dual-channel samples directly to CSV.
 
 Run from repo root (with .venv active):
     python start_lsl_stream.py
     python start_lsl_stream.py --port COM4
+    python start_lsl_stream.py --ble
+    python start_lsl_stream.py --ble --ble-address AA:BB:CC:DD:EE:FF --record
     python start_lsl_stream.py --left COM6 --right COM7
 """
 
 import argparse
+import asyncio
+import csv
+from datetime import datetime
 import re
 import sys
 import threading
@@ -34,7 +39,7 @@ import serial.tools.list_ports
 DEFAULT_LEFT_PORT   = "AUTO"
 DEFAULT_RIGHT_PORT  = "AUTO"
 DEFAULT_BINARY_PIN  = 2          # Analog Pin A2 -> raw packet slot index 2 (Uno R4)
-DEFAULT_TEXT_PIN    = 0          # First column on single-channel ESP32-C3 plain-text stream
+DEFAULT_TEXT_PIN    = 0          # First column on ESP32-C3 plain-text stream
 BAUDRATES           = [230400, 115200]
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -55,8 +60,8 @@ SUPPORTED_BOARDS = {
     "UNO-R4":       {"sampling_rate": 500, "num_channels": 6,  "resolution": 14, "protocol": "chords_binary"},
     "UNO-R3":       {"sampling_rate": 250, "num_channels": 6,  "resolution": 10, "protocol": "chords_binary"},
     "MEGA-2560-R3": {"sampling_rate": 250, "num_channels": 16, "resolution": 10, "protocol": "chords_binary"},
-    "ESP32-C3":     {"sampling_rate": 500, "num_channels": 1,  "resolution": 12, "protocol": "plain_text"},
-    "ESP32C3":      {"sampling_rate": 500, "num_channels": 1,  "resolution": 12, "protocol": "plain_text"},
+    "ESP32-C3":     {"sampling_rate": 500, "num_channels": 2,  "resolution": 12, "protocol": "plain_text"},
+    "ESP32C3":      {"sampling_rate": 500, "num_channels": 2,  "resolution": 12, "protocol": "plain_text"},
     "NPG-LITE":     {"sampling_rate": 500, "num_channels": 3,  "resolution": 12, "protocol": "chords_binary"},
 }
 
@@ -66,6 +71,54 @@ _NUMERIC_LINE_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:[\s,;]+[+-]?\d+(?:\.\d+)?)
 latest_samples = {"left": 0.0, "right": 0.0}
 running = True
 packet_counters = {"left": 0, "right": 0}
+
+
+class DirectCSVRecorder:
+    """Lightweight 500 Hz raw CSV logger for CLI bridge runs (`--record`)."""
+
+    def __init__(self, path: str, board: str, protocol: str, sampling_rate: int, resolution: int):
+        self.path = path
+        self.board = board
+        self.protocol = protocol
+        self.sampling_rate = sampling_rate
+        self.resolution = resolution
+        self.sample_index = 0
+        self.t0 = None
+        self._lock = threading.Lock()
+        self._file = open(path, "w", newline="", encoding="utf-8")
+        self._writer = csv.writer(self._file)
+        self._file.write("# TensionBudget Session Recording\n")
+        self._file.write(f"# Board: {board}\n")
+        self._file.write(f"# Protocol: {protocol}\n")
+        self._file.write(f"# Sampling Rate: {sampling_rate} Hz\n")
+        self._file.write(f"# Resolution: {resolution} bits\n")
+        self._file.write("# Channels: 2\n")
+        self._file.write("# Channel Map: {'left': 0, 'right': 1}\n")
+        self._writer.writerow(["Sample_Index", "Timestamp_s", "Arduino_Counter", "Channel1", "Channel2"])
+
+    def write_sample(self, left_val: float, right_val: float, hw_counter: int | None = None):
+        with self._lock:
+            now = time.perf_counter()
+            if self.t0 is None:
+                self.t0 = now
+            self.sample_index += 1
+            rel_t = now - self.t0
+            c_val = hw_counter if hw_counter is not None else ""
+            self._writer.writerow([
+                self.sample_index,
+                f"{rel_t:.6f}",
+                c_val,
+                round(float(left_val), 3),
+                round(float(right_val), 3),
+            ])
+            if self.sample_index % 500 == 0:
+                self._file.flush()
+
+    def close(self):
+        with self._lock:
+            if self._file and not self._file.closed:
+                self._file.flush()
+                self._file.close()
 
 
 def parse_plain_text_line(line: str) -> list[float] | None:
@@ -139,9 +192,7 @@ def auto_detect_ports(
     left_req: str = "AUTO",
     right_req: str = "AUTO",
 ) -> dict:
-    """
-    Resolve hardware serial port(s) and acquisition topology ('single' vs 'dual').
-    """
+    """Resolve hardware serial port(s) and acquisition topology ('single' vs 'dual')."""
     candidates = list_hardware_ports()
     port_hints = {p.device: classify_port_hardware(p) for p in candidates}
 
@@ -151,7 +202,6 @@ def auto_detect_ports(
             return {"mode": "none", "hints": port_hints}
         return {"mode": "single", "port": chosen, "hints": port_hints}
 
-    # Explicit dual ports passed on CLI
     if left_req != "AUTO" and right_req != "AUTO":
         if left_req == right_req:
             print(f"Notice: --left and --right both specify {left_req}; running in single-board mode.")
@@ -175,7 +225,6 @@ def auto_detect_ports(
         right_port = candidates[1].device if right_req == "AUTO" else right_req
         return {"mode": "dual", "left": left_port, "right": right_port, "hints": port_hints}
 
-    # mode == "auto": 1 port -> single board (e.g. ESP32-C3); 2+ ports -> dual boards (e.g. dual Uno R4)
     if len(candidates) == 1 and left_req == "AUTO" and right_req == "AUTO":
         return {"mode": "single", "port": candidates[0].device, "hints": port_hints}
 
@@ -198,16 +247,12 @@ def connect_board(
     baudrates: list[int] | None = None,
     port_hint: str | None = None,
 ) -> tuple[serial.Serial, dict] | None:
-    """
-    Connect to an acquisition board (ESP32-C3 or Arduino Uno R4) on `port`,
-    auto-detecting baudrate and protocol ('plain_text' vs 'chords_binary').
-    """
+    """Connect to an acquisition board on `port`, auto-detecting baudrate & protocol."""
     rates = baudrates or BAUDRATES
     for baud in rates:
         ser = None
         try:
             ser = serial.Serial(port, baudrate=baud, timeout=0.5)
-            # Allow USB CDC / bootloader reset settle and discard initial ROM boot noise
             time.sleep(1.2)
             try:
                 ser.reset_input_buffer()
@@ -262,7 +307,7 @@ def connect_board(
                 print(f"  [OK] Connected to {board_name} plain-text CSV stream on {port} (@ {baud} baud, {plain_cols} ch, {res}-bit)")
                 return ser, info
 
-            # 3. Attempt WHORU handshake (for Chords firmware waiting on command)
+            # 3. Attempt WHORU handshake
             for _ in range(3):
                 try:
                     ser.write(b"WHORU\n")
@@ -303,7 +348,6 @@ def connect_board(
                     print(f"  [OK] Connected to {resp} on {port} (@ {baud} baud, {protocol}, {num_ch} ch, {cfg['resolution']}-bit)")
                     return ser, info
 
-                # Firmware didn't answer WHORU, but sent numeric CSV line
                 parsed = parse_plain_text_line(resp)
                 if parsed is not None:
                     board_name = port_hint or "ESP32-C3"
@@ -347,6 +391,7 @@ def reader_thread(
     outlet: StreamOutlet | None,
     board_info: dict,
     pin_index: int,
+    recorder: DirectCSVRecorder | None = None,
 ):
     """Background worker reading packets or text lines from one board in dual-board mode."""
     global latest_samples, running, packet_counters
@@ -390,7 +435,10 @@ def reader_thread(
                     packet_counters[side] += 1
                     stream_started = True
                     if push_lsl and outlet:
-                        outlet.push_sample([latest_samples["left"], latest_samples["right"]])
+                        l_v, r_v = latest_samples["left"], latest_samples["right"]
+                        outlet.push_sample([l_v, r_v])
+                        if recorder:
+                            recorder.write_sample(l_v, r_v)
             else:
                 while len(buf) >= pkt_len:
                     idx = buf.find(bytes([SYNC1, SYNC2]))
@@ -410,7 +458,10 @@ def reader_thread(
                             packet_counters[side] += 1
                             stream_started = True
                             if push_lsl and outlet:
-                                outlet.push_sample([latest_samples["left"], latest_samples["right"]])
+                                l_v, r_v = latest_samples["left"], latest_samples["right"]
+                                outlet.push_sample([l_v, r_v])
+                                if recorder:
+                                    recorder.write_sample(l_v, r_v, hw_counter=pkt[2])
                         del buf[: idx + pkt_len]
                     else:
                         if not stream_started and time.time() - last_diag_print > 2.0:
@@ -439,9 +490,10 @@ def single_board_reader_thread(
     left_pin: int,
     right_pin: int | None,
     mirror: bool = True,
+    recorder: DirectCSVRecorder | None = None,
 ):
     """
-    Background worker reading 1-channel or 2-channel data from a single board
+    Background worker reading 2-channel or 1-channel data from a single board
     (e.g. ESP32-C3 plain-text/CSV or single Chords binary board) and pushing
     synchronized 2-channel bilateral samples to LSL.
     """
@@ -487,10 +539,14 @@ def single_board_reader_thread(
                     l_val = vals[l_idx]
                     if right_pin is not None and right_pin < len(vals):
                         r_val = vals[right_pin]
+                    elif len(vals) >= 2 and right_pin is None:
+                        r_val = vals[1 if l_idx == 0 else 0]
                     else:
                         r_val = l_val if mirror else 0.0
 
                     outlet.push_sample([l_val, r_val])
+                    if recorder:
+                        recorder.write_sample(l_val, r_val)
                     packet_counters["left"] += 1
                     packet_counters["right"] += 1
                     stream_started = True
@@ -515,6 +571,8 @@ def single_board_reader_thread(
                             else:
                                 r_val = l_val if mirror else 0.0
                             outlet.push_sample([l_val, r_val])
+                            if recorder:
+                                recorder.write_sample(l_val, r_val, hw_counter=pkt[2])
                             packet_counters["left"] += 1
                             packet_counters["right"] += 1
                             stream_started = True
@@ -567,177 +625,319 @@ def _create_lsl_outlet(
     return StreamOutlet(info)
 
 
-def main():
+def _run_ble_bridge(args, recorder: DirectCSVRecorder | None = None):
+    """Connect to an ESP32-C3 / NPG-Lite over BLE and stream 2-channel 500 Hz data to LSL."""
     global running, packet_counters
-    parser = argparse.ArgumentParser(description="TensionBudget USB-to-LSL Bridge (Dual Uno R4 or Single ESP32-C3)")
-    parser.add_argument("--mode", choices=["auto", "single", "dual"], default="auto",
-                        help="Hardware topology: auto (default), single (ESP32-C3 / 1 board), or dual (2x Uno R4)")
-    parser.add_argument("--port", default=None, help="Explicit serial port for single-board mode (e.g. COM4)")
-    parser.add_argument("--left", dest="left_port", default=DEFAULT_LEFT_PORT,
-                        help="Explicit serial port for Left Trapezius in dual mode (default: AUTO)")
-    parser.add_argument("--right", dest="right_port", default=DEFAULT_RIGHT_PORT,
-                        help="Explicit serial port for Right Trapezius in dual mode (default: AUTO)")
-    parser.add_argument("--pin", type=int, default=None,
-                        help="Channel/column index override for Left EMG (default: 0 for plain-text, 2 for binary A2)")
-    parser.add_argument("--right-pin", type=int, default=None,
-                        help="Optional second channel/column index on a single board for Right EMG")
-    parser.add_argument("--baud", type=int, default=None, help="Explicit serial baud rate (e.g. 230400 or 115200)")
-    parser.add_argument("--no-mirror", action="store_true",
-                        help="In 1-channel single-board mode, fill Right LSL channel with 0.0 instead of mirroring Left")
-    args = parser.parse_args()
+    from chordspy.chords_ble import Chords_BLE
 
-    print("=" * 68)
-    print("  TensionBudget — USB-to-LSL Bridge (Uno R4 Dual / ESP32-C3 Single)")
-    print("=" * 68)
+    device_address = args.ble_address
+    device_label = device_address or "AUTO"
 
-    baudrates = [args.baud] if args.baud else BAUDRATES
-    topo = auto_detect_ports(
-        mode=args.mode,
-        port_req=args.port,
-        left_req=args.left_port,
-        right_req=args.right_port,
+    if not device_address:
+        devices = asyncio.run(Chords_BLE.scan_devices(timeout=5.0))
+        if not devices:
+            print("\n[ERROR] No compatible BLE devices (TensionBudget-ESP32C3 / NPG) found.")
+            print("   Make sure the ESP32-C3 is powered on and advertising BLE, or pass --ble-address XX:XX:XX:XX:XX:XX")
+            return False
+        print(f"Discovered {len(devices)} BLE device(s):")
+        for i, d in enumerate(devices, start=1):
+            print(f"   [{i}] {d.name} ({d.address})")
+        # Prefer TRAPEZIUS / TensionBudget / ESP32 devices first if multiple exist
+        chosen = next(
+            (d for d in devices if d.name and any(k in d.name.upper() for k in ("TRAPEZIUS", "TENSIONBUDGET", "ESP32", "TB-"))),
+            devices[0],
+        )
+        device_address = chosen.address
+        device_label = f"{chosen.name} ({chosen.address})"
+
+    left_pin = args.pin if args.pin is not None else 0
+    right_pin = args.right_pin if args.right_pin is not None else 1
+    mirror = not args.no_mirror
+
+    outlet = _create_lsl_outlet(
+        sampling_rate=500,
+        resolution=12,
+        source_id="esp32_c3_ble",
+        board_label="ESP32-C3",
+        protocol="ble",
+        channels_mode="single_dual_ch",
     )
 
-    if topo["mode"] == "none":
-        print("\n[ERROR] No compatible USB/Serial acquisition boards detected.")
-        print("   Check USB cable & drivers, or pass explicit ports:")
-        print("   - Single ESP32-C3 : python start_lsl_stream.py --port COM4")
-        print("   - Dual Uno R4     : python start_lsl_stream.py --left COM6 --right COM7")
-        sys.exit(1)
-
-    hints = topo.get("hints", {})
-
-    if topo["mode"] == "single":
-        port = topo["port"]
-        print(f"\nEngaging Single-Board Hardware Bridge -> Port: {port}")
-        conn = connect_board(port, baudrates=baudrates, port_hint=hints.get(port))
-        if not conn:
-            sys.exit(1)
-        ser, binfo = conn
-
-        default_pin = DEFAULT_TEXT_PIN if binfo["protocol"] == "plain_text" else DEFAULT_BINARY_PIN
-        if binfo["protocol"] == "chords_binary" and binfo["num_channels"] <= DEFAULT_BINARY_PIN:
-            default_pin = 0
-        left_pin = args.pin if args.pin is not None else default_pin
-
-        right_pin = args.right_pin
-        if right_pin is None and binfo["protocol"] == "plain_text" and binfo["num_channels"] >= 2 and args.pin is None:
-            right_pin = 1
-
-        mirror = not args.no_mirror
-        if right_pin is not None:
-            ch_mode = "single_dual_ch"
-        elif mirror:
-            ch_mode = "single_mirrored"
+    def on_ble_sample(channels: list[float], sample_counter: int | None):
+        l_idx = left_pin if left_pin < len(channels) else 0
+        l_val = channels[l_idx]
+        if right_pin < len(channels):
+            r_val = channels[right_pin]
         else:
-            ch_mode = "single_unilateral"
+            r_val = l_val if mirror else 0.0
+        outlet.push_sample([l_val, r_val])
+        if recorder:
+            recorder.write_sample(l_val, r_val, hw_counter=sample_counter)
+        packet_counters["left"] += 1
+        packet_counters["right"] += 1
 
-        source_id = f"{binfo['board'].lower().replace('-', '_')}_usb"
-        outlet = _create_lsl_outlet(
-            sampling_rate=binfo["sampling_rate"],
-            resolution=binfo["resolution"],
-            source_id=source_id,
-            board_label=binfo["board"],
-            protocol=binfo["protocol"],
-            channels_mode=ch_mode,
-        )
+    ble_client = Chords_BLE(sample_callback=on_ble_sample)
+    ble_thread = threading.Thread(target=ble_client.connect, args=(device_address,), daemon=True)
+    ble_thread.start()
 
-        print(f"\n[OK] {binfo['board']} LSL stream active and broadcasting!")
-        print(f"   Port / Protocol : {port} ({binfo['protocol']} @ {binfo['baudrate']} baud)")
-        print(f"   Channel 0 -> Left EMG  (slot/col {left_pin})")
-        if right_pin is not None:
-            print(f"   Channel 1 -> Right EMG (slot/col {right_pin})")
-        elif mirror:
-            print(f"   Channel 1 -> Right EMG (mirrored from single sensor on slot/col {left_pin})")
-        else:
-            print("   Channel 1 -> Right EMG (0.0 — unilateral mode)")
-        print(f"   Sampling rate   : ~{binfo['sampling_rate']} Hz | ADC Resolution: {binfo['resolution']}-bit")
-        print("\n   NOW launch TensionBudget Monitor in your second terminal:")
-        print("   python -m chordspy.tensionbudget_app")
-        print("\n   Press Ctrl+C here to stop streaming cleanly.\n")
+    print(f"\nConnecting via Bluetooth Low Energy to {device_label}...")
+    if not ble_client.connection_event.wait(timeout=15.0):
+        print("[ERROR] Could not connect to ESP32-C3 over BLE.")
+        if ble_client.last_error:
+            print(f"   Reason: {ble_client.last_error}")
+        print("   TIP: If Bluetooth LE Explorer or Windows Bluetooth Settings is currently connected")
+        print("        to the ESP32-C3, CLOSE Bluetooth LE Explorer first (BLE allows only 1 connection).")
+        ble_client.stop()
+        return False
 
-        t_single = threading.Thread(
-            target=single_board_reader_thread,
-            args=(ser, binfo, outlet, left_pin, right_pin, mirror),
-            daemon=True,
-        )
-        t_single.start()
-
-    else:
-        left_port = topo["left"]
-        right_port = topo["right"]
-        print(f"\nEngaging Dual-Board Bilateral Bridge -> Left: {left_port} | Right: {right_port}")
-
-        conn_l = connect_board(left_port, baudrates=baudrates, port_hint=hints.get(left_port))
-        conn_r = connect_board(right_port, baudrates=baudrates, port_hint=hints.get(right_port))
-
-        if not conn_l or not conn_r:
-            print(f"\n[ERROR] Could not establish connection with BOTH devices ({left_port} and {right_port}).")
-            if conn_l:
-                conn_l[0].close()
-            if conn_r:
-                conn_r[0].close()
-            sys.exit(1)
-
-        ser_left, info_l = conn_l
-        ser_right, info_r = conn_r
-        srate = info_l["sampling_rate"]
-        res = min(info_l["resolution"], info_r["resolution"])
-        pin_l = args.pin if args.pin is not None else (DEFAULT_TEXT_PIN if info_l["protocol"] == "plain_text" else DEFAULT_BINARY_PIN)
-        pin_r = args.right_pin if args.right_pin is not None else (DEFAULT_TEXT_PIN if info_r["protocol"] == "plain_text" else DEFAULT_BINARY_PIN)
-
-        outlet = _create_lsl_outlet(
-            sampling_rate=srate,
-            resolution=res,
-            source_id="dual_uno_r4_usb" if info_l["board"] == "UNO-R4" else "dual_usb_bridge",
-            board_label=f"{info_l['board']}+{info_r['board']}",
-            protocol=info_l["protocol"],
-            channels_mode="dual_boards",
-        )
-
-        print("\n[OK] Dual-Board LSL bilateral stream active and broadcasting!")
-        print(f"   Channel 0 -> Left EMG  ({left_port}, {info_l['board']}, slot {pin_l})")
-        print(f"   Channel 1 -> Right EMG ({right_port}, {info_r['board']}, slot {pin_r})")
-        print(f"   Sampling rate: ~{srate} Hz | ADC Resolution: {res}-bit")
-        print("\n   NOW launch TensionBudget Monitor in your second terminal:")
-        print("   python -m chordspy.tensionbudget_app")
-        print("\n   Press Ctrl+C here to stop streaming cleanly.\n")
-
-        t_left = threading.Thread(
-            target=reader_thread,
-            args=(ser_left, "left", True, outlet, info_l, pin_l),
-            daemon=True,
-        )
-        t_right = threading.Thread(
-            target=reader_thread,
-            args=(ser_right, "right", False, None, info_r, pin_r),
-            daemon=True,
-        )
-        t_left.start()
-        t_right.start()
+    print("\n[OK] ESP32-C3 BLE bilateral LSL stream active and broadcasting!")
+    print(f"   Device          : {device_label}")
+    print(f"   Channel 0 -> Left EMG  (BLE slot {left_pin}, GPIO0 / A0)")
+    print(f"   Channel 1 -> Right EMG (BLE slot {right_pin}, GPIO1 / A1)")
+    print("   Sampling rate   : ~500 Hz (batched 10 samples/notification) | ADC Resolution: 12-bit")
+    if recorder:
+        print(f"   Recording CSV   : {recorder.path}")
+    print("\n   NOW launch TensionBudget Monitor in your second terminal:")
+    print("   python -m chordspy.tensionbudget_app")
+    print("\n   Press Ctrl+C here to stop streaming cleanly.\n")
 
     last_report = time.time()
     try:
-        while True:
+        while running and ble_thread.is_alive():
             time.sleep(1.0)
             now = time.time()
             if now - last_report >= 5.0:
                 elapsed = now - last_report
                 rate_l = packet_counters["left"] / elapsed
                 rate_r = packet_counters["right"] / elapsed
-                if topo["mode"] == "single":
-                    print(f"  Streaming... Rate ({topo['port']}): {rate_l:.0f} Hz")
-                else:
-                    print(f"  Streaming... Rates: Left ({topo['left']}) = {rate_l:.0f} Hz  |  Right ({topo['right']}) = {rate_r:.0f} Hz")
+                dropped = ble_client.total_missing_samples
+                print(
+                    f"  Streaming (BLE)... Left = {rate_l:.0f} Hz | Right = {rate_r:.0f} Hz "
+                    f"| Total BLE drops = {dropped}"
+                )
                 packet_counters["left"] = 0
                 packet_counters["right"] = 0
                 last_report = now
-
     except KeyboardInterrupt:
-        print("\n\nStopping stream (Ctrl+C received)...")
+        print("\n\nStopping BLE stream (Ctrl+C received)...")
         running = False
-        time.sleep(0.5)
-        print("Serial port(s) closed. LSL stream ended.")
+    finally:
+        ble_client.stop()
+        ble_thread.join(timeout=2.0)
+    return True
+
+
+def main():
+    global running, packet_counters
+    parser = argparse.ArgumentParser(description="TensionBudget USB & BLE LSL Bridge (ESP32-C3 Dual-Ch / Uno R4 Dual)")
+    parser.add_argument("--transport", choices=["auto", "usb", "ble"], default="auto",
+                        help="Transport layer: auto (USB then BLE fallback), usb, or ble")
+    parser.add_argument("--ble", action="store_true", help="Shortcut for --transport ble")
+    parser.add_argument("--ble-address", default=None, help="Explicit BLE MAC address (e.g. AA:BB:CC:DD:EE:FF)")
+    parser.add_argument("--mode", choices=["auto", "single", "dual"], default="auto",
+                        help="USB topology: auto (default), single (ESP32-C3 / 1 board), or dual (2x Uno R4)")
+    parser.add_argument("--port", default=None, help="Explicit USB serial port for single-board mode (e.g. COM4)")
+    parser.add_argument("--left", dest="left_port", default=DEFAULT_LEFT_PORT,
+                        help="Explicit USB serial port for Left Trapezius in dual mode (default: AUTO)")
+    parser.add_argument("--right", dest="right_port", default=DEFAULT_RIGHT_PORT,
+                        help="Explicit USB serial port for Right Trapezius in dual mode (default: AUTO)")
+    parser.add_argument("--pin", "--left-pin", dest="pin", type=int, default=None,
+                        help="Channel/column index for Left EMG (default: 0 for plain-text/BLE, 2 for Uno R4 binary)")
+    parser.add_argument("--right-pin", type=int, default=None,
+                        help="Second channel/column index on a single board for Right EMG (auto: 1 when 2+ ch)")
+    parser.add_argument("--baud", type=int, default=None, help="Explicit USB serial baud rate (e.g. 230400 or 115200)")
+    parser.add_argument("--no-mirror", action="store_true",
+                        help="In 1-channel mode, fill Right LSL channel with 0.0 instead of mirroring Left")
+    parser.add_argument("--record", nargs="?", const="AUTO", default=None,
+                        help="Record raw 500 Hz dual-channel samples directly to CSV (optional filename)")
+    args = parser.parse_args()
+
+    transport = "ble" if (args.ble or args.ble_address) else args.transport
+
+    print("=" * 70)
+    print("  TensionBudget — USB & BLE LSL Bridge (ESP32-C3 2-Ch / Uno R4 Dual)")
+    print("=" * 70)
+
+    recorder = None
+    if args.record is not None:
+        rec_path = args.record
+        if rec_path == "AUTO":
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            rec_path = f"TB_esp32c3_{ts}.csv"
+        recorder = DirectCSVRecorder(
+            path=rec_path,
+            board="ESP32-C3",
+            protocol=transport,
+            sampling_rate=500,
+            resolution=12,
+        )
+
+    try:
+        if transport == "ble":
+            ok = _run_ble_bridge(args, recorder=recorder)
+            sys.exit(0 if ok else 1)
+
+        baudrates = [args.baud] if args.baud else BAUDRATES
+        topo = auto_detect_ports(
+            mode=args.mode,
+            port_req=args.port,
+            left_req=args.left_port,
+            right_req=args.right_port,
+        )
+
+        if topo["mode"] == "none":
+            if transport == "auto":
+                print("\nNo USB Serial devices found. Scanning Bluetooth Low Energy (BLE)...")
+                ok = _run_ble_bridge(args, recorder=recorder)
+                sys.exit(0 if ok else 1)
+            print("\n[ERROR] No compatible USB/Serial acquisition boards detected.")
+            print("   - Single ESP32-C3 (USB) : python start_lsl_stream.py --port COM4")
+            print("   - Single ESP32-C3 (BLE) : python start_lsl_stream.py --ble")
+            print("   - Dual Uno R4 (USB)     : python start_lsl_stream.py --left COM6 --right COM7")
+            sys.exit(1)
+
+        hints = topo.get("hints", {})
+
+        if topo["mode"] == "single":
+            port = topo["port"]
+            print(f"\nEngaging Single-Board Hardware Bridge -> Port: {port}")
+            conn = connect_board(port, baudrates=baudrates, port_hint=hints.get(port))
+            if not conn:
+                sys.exit(1)
+            ser, binfo = conn
+
+            default_pin = DEFAULT_TEXT_PIN if binfo["protocol"] == "plain_text" else DEFAULT_BINARY_PIN
+            if binfo["protocol"] == "chords_binary" and binfo["num_channels"] <= DEFAULT_BINARY_PIN:
+                default_pin = 0
+            left_pin = args.pin if args.pin is not None else default_pin
+
+            right_pin = args.right_pin
+            if right_pin is None and binfo["num_channels"] >= 2:
+                # Automatically map second channel on single board (e.g. ESP32-C3 GPIO1 / col 1)
+                right_pin = 1 if left_pin == 0 else 0
+
+            mirror = not args.no_mirror
+            if right_pin is not None and right_pin < binfo["num_channels"]:
+                ch_mode = "single_dual_ch"
+            elif mirror:
+                ch_mode = "single_mirrored"
+            else:
+                ch_mode = "single_unilateral"
+
+            source_id = f"{binfo['board'].lower().replace('-', '_')}_usb"
+            outlet = _create_lsl_outlet(
+                sampling_rate=binfo["sampling_rate"],
+                resolution=binfo["resolution"],
+                source_id=source_id,
+                board_label=binfo["board"],
+                protocol=binfo["protocol"],
+                channels_mode=ch_mode,
+            )
+
+            print(f"\n[OK] {binfo['board']} LSL stream active and broadcasting!")
+            print(f"   Port / Protocol : {port} ({binfo['protocol']} @ {binfo['baudrate']} baud)")
+            print(f"   Channel 0 -> Left EMG  (slot/col {left_pin})")
+            if ch_mode == "single_dual_ch":
+                print(f"   Channel 1 -> Right EMG (slot/col {right_pin} — independent sensor)")
+            elif mirror:
+                print(f"   Channel 1 -> Right EMG (mirrored from single sensor on slot/col {left_pin})")
+            else:
+                print("   Channel 1 -> Right EMG (0.0 — unilateral mode)")
+            print(f"   Sampling rate   : ~{binfo['sampling_rate']} Hz | ADC Resolution: {binfo['resolution']}-bit")
+            if recorder:
+                print(f"   Recording CSV   : {recorder.path}")
+            print("\n   NOW launch TensionBudget Monitor in your second terminal:")
+            print("   python -m chordspy.tensionbudget_app")
+            print("\n   Press Ctrl+C here to stop streaming cleanly.\n")
+
+            t_single = threading.Thread(
+                target=single_board_reader_thread,
+                args=(ser, binfo, outlet, left_pin, right_pin, mirror, recorder),
+                daemon=True,
+            )
+            t_single.start()
+
+        else:
+            left_port = topo["left"]
+            right_port = topo["right"]
+            print(f"\nEngaging Dual-Board Bilateral Bridge -> Left: {left_port} | Right: {right_port}")
+
+            conn_l = connect_board(left_port, baudrates=baudrates, port_hint=hints.get(left_port))
+            conn_r = connect_board(right_port, baudrates=baudrates, port_hint=hints.get(right_port))
+
+            if not conn_l or not conn_r:
+                print(f"\n[ERROR] Could not establish connection with BOTH devices ({left_port} and {right_port}).")
+                if conn_l:
+                    conn_l[0].close()
+                if conn_r:
+                    conn_r[0].close()
+                sys.exit(1)
+
+            ser_left, info_l = conn_l
+            ser_right, info_r = conn_r
+            srate = info_l["sampling_rate"]
+            res = min(info_l["resolution"], info_r["resolution"])
+            pin_l = args.pin if args.pin is not None else (DEFAULT_TEXT_PIN if info_l["protocol"] == "plain_text" else DEFAULT_BINARY_PIN)
+            pin_r = args.right_pin if args.right_pin is not None else (DEFAULT_TEXT_PIN if info_r["protocol"] == "plain_text" else DEFAULT_BINARY_PIN)
+
+            outlet = _create_lsl_outlet(
+                sampling_rate=srate,
+                resolution=res,
+                source_id="dual_uno_r4_usb" if info_l["board"] == "UNO-R4" else "dual_usb_bridge",
+                board_label=f"{info_l['board']}+{info_r['board']}",
+                protocol=info_l["protocol"],
+                channels_mode="dual_boards",
+            )
+
+            print("\n[OK] Dual-Board LSL bilateral stream active and broadcasting!")
+            print(f"   Channel 0 -> Left EMG  ({left_port}, {info_l['board']}, slot {pin_l})")
+            print(f"   Channel 1 -> Right EMG ({right_port}, {info_r['board']}, slot {pin_r})")
+            print(f"   Sampling rate: ~{srate} Hz | ADC Resolution: {res}-bit")
+            if recorder:
+                print(f"   Recording CSV: {recorder.path}")
+            print("\n   NOW launch TensionBudget Monitor in your second terminal:")
+            print("   python -m chordspy.tensionbudget_app")
+            print("\n   Press Ctrl+C here to stop streaming cleanly.\n")
+
+            t_left = threading.Thread(
+                target=reader_thread,
+                args=(ser_left, "left", True, outlet, info_l, pin_l, recorder),
+                daemon=True,
+            )
+            t_right = threading.Thread(
+                target=reader_thread,
+                args=(ser_right, "right", False, None, info_r, pin_r, None),
+                daemon=True,
+            )
+            t_left.start()
+            t_right.start()
+
+        last_report = time.time()
+        try:
+            while True:
+                time.sleep(1.0)
+                now = time.time()
+                if now - last_report >= 5.0:
+                    elapsed = now - last_report
+                    rate_l = packet_counters["left"] / elapsed
+                    rate_r = packet_counters["right"] / elapsed
+                    if topo["mode"] == "single":
+                        print(f"  Streaming... Left = {rate_l:.0f} Hz | Right = {rate_r:.0f} Hz ({topo['port']})")
+                    else:
+                        print(f"  Streaming... Left ({topo['left']}) = {rate_l:.0f} Hz | Right ({topo['right']}) = {rate_r:.0f} Hz")
+                    packet_counters["left"] = 0
+                    packet_counters["right"] = 0
+                    last_report = now
+
+        except KeyboardInterrupt:
+            print("\n\nStopping stream (Ctrl+C received)...")
+            running = False
+            time.sleep(0.5)
+            print("Serial port(s) closed. LSL stream ended.")
+    finally:
+        if recorder:
+            recorder.close()
+            print(f"Saved raw 500 Hz CSV recording: {recorder.path}")
 
 
 if __name__ == "__main__":
