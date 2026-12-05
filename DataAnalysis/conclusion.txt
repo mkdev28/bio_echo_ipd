@@ -1,0 +1,139 @@
+================================================================================
+TENSIONBUDGET / BIOECHO — DATA ANALYSIS CONCLUSION & MODELING GUIDE
+================================================================================
+Generated from live Supabase database export:
+  - Raw records   : 29 user profiles, 68 sessions, 399 epochs
+  - Clean dataset : 371 epochs across 40 sessions and 24 subjects
+                    (28 test/null-user epochs removed; 361 labeled CR-10 epochs;
+                     319 consecutive 5-minute t -> t+5 min forecasting pairs)
+
+--------------------------------------------------------------------------------
+1. DATA QUALITY & PREPROCESSING SUMMARY
+--------------------------------------------------------------------------------
+- Label completeness is very high: 97.3% of clean epochs (361/371) include a
+  user-reported Borg CR-10 strain score.
+- All 371 clean epochs use the modern 'phase11_edge_padding' pipeline, and 100%
+  have valid MDF values (no resting-state NULL gaps in this sample).
+- 85.2% of epochs satisfy the Phase 12 buffer target (n_windows >= 300).
+- Note on small smoke-test records: 'cloud_smoke_desktop_subject' and
+  'cloud_smoke_web_subject' still appear with 1 unlabeled epoch each; consider
+  adding them to TESTER_USERS in future training runs.
+
+--------------------------------------------------------------------------------
+2. DEMOGRAPHICS: WHO IS IN THE DATASET & DOES IT AFFECT STRAIN?
+--------------------------------------------------------------------------------
+- Sample profile (22 subjects with complete profiles):
+  * Sex    : Heavily male-skewed (20 Male, 2 Female, 2 Unknown).
+  * Age    : Mostly young adults (Median = 20.5 years, IQR = 1.5, range 17.2-72.2).
+  * Height : Median = 173.0 cm (range 157.8 - 187.0 cm).
+  * Weight : Median = 65.0 kg (range 51.0 - 90.0 kg).
+  * BMI    : Median = 22.4 (range 17.8 - 27.2).
+- Key takeaway:
+  * Age, sex, height, weight, and BMI do NOT directly predict average reported
+    strain (all p > 0.16). However, because 20 of 22 labeled subjects are male
+    and mostly ~20 years old, the dataset does not yet generalize well to older
+    adults or female workers.
+  * Importantly, Age (rho = -0.43, p = 0.044) and BMI (rho = -0.45, p = 0.035)
+    both correlate negatively with baseline calibration RMS (left). Older or
+    higher-BMI users produce lower raw calibration voltage, which confirms that
+    personal shrug calibration is essential before comparing EMG across users.
+
+--------------------------------------------------------------------------------
+3. MINUTE-WISE TRENDS: HOW STRAIN & EMG EVOLVE OVER A SESSION
+--------------------------------------------------------------------------------
+- Subjective Strain (CR-10) climbs steadily with time:
+  * 0 min  : mean 1.25 (median 0.0)
+  * 15 min : mean 2.23 (median 2.5)
+  * 30 min : mean 3.07 (median 3.0)
+  * 60 min : mean 3.21 (median 3.0)
+  * 80 min : mean 4.30 (median 4.0)
+  (Caution: sample size drops after 75 minutes; data beyond 90 minutes comes
+   almost entirely from 1-2 long sessions and should not be over-interpreted.)
+- Cumulative EIndex tracks session fatigue well:
+  * Both left and right eindex_cumulative rise steadily from ~2.2-2.5 at 0 min
+    to ~30-39 by 60-80 min, mirroring the rise in perceived CR-10 strain.
+- Composite Score stays relatively flat (~1.6 to 1.9) across 0-80 minutes:
+  * It captures instantaneous posture/load intensity rather than cumulative
+    fatigue over time.
+- 5-Minute Strain Persistence (Delta CR-10):
+  * In 57.4% of consecutive 5-minute steps, strain does not change at all
+    (delta = 0). Strain increases in 26.0% of steps and decreases in 16.6%
+    (mean change = +0.147 +/- 0.876).
+  * This means "no change from current strain" is already a strong baseline,
+    and models must prove they beat persistence—especially on the 42.6% of
+    epochs where strain actually changes.
+
+--------------------------------------------------------------------------------
+4. FEATURE CORRELATIONS, SIMPSON'S PARADOX & MULTICOLLINEARITY
+--------------------------------------------------------------------------------
+- Strongest predictors of both current and future (+5 min) strain:
+  1. eindex_cumulative_right (within-subject rho = +0.533 current, +0.478 future)
+  2. eindex_cumulative_left  (within-subject rho = +0.522 current, +0.463 future)
+  3. elapsed_minutes         (within-subject rho = +0.511 current, +0.462 future)
+- Crucial finding — Pooled vs. Within-Subject Correlations (Simpson's Paradox):
+  * When all users are pooled together, live EMG features like composite_score
+    (rho = -0.003), apdf_50_left (rho = -0.039), and eindex_live_right (+0.017)
+    look unrelated to CR-10.
+  * Once each user's personal baseline is subtracted (within-subject analysis),
+    those same features become statistically significant (rho = +0.135 to +0.173,
+    p <= 0.01).
+  * Conclusion: Different people rate the same muscle tension differently on the
+    CR-10 scale. Any model MUST include per-user baselines (random intercepts)
+    or user-centered features.
+- Bilateral Symmetry:
+  * Cumulative EIndex is nearly identical on left and right (rho = 0.985), and
+    live APDF/EIndex are moderately correlated (rho = 0.58 - 0.66). Fatigue
+    slope (rho = 0.177) and total_suma_bursts (rho = 0.265) behave more
+    independently between left and right shoulders.
+- Severe Multicollinearity (VIF):
+  * Several features are heavily redundant: apdf_50_left (VIF = 199.5),
+    apdf_10_left (VIF = 167.7), eindex_cumulative_right/left (VIF ~ 148),
+    apdf_50_right (VIF = 109.0), and mdf_hz/mnf_hz (VIF = 12 - 26).
+  * Unregularized linear regression will produce unstable weights.
+
+--------------------------------------------------------------------------------
+5. MODEL SUITABILITY & RECOMMENDED ALTERNATIVE MODELS
+--------------------------------------------------------------------------------
+Because your dataset has (a) 22-24 subjects with repeated 5-min measurements,
+(b) strong user-specific CR-10 baselines, (c) high feature multicollinearity,
+and (d) 57.4% zero-change transitions:
+
+1. VALIDATION RULE (NON-NEGOTIABLE):
+   Always use Leave-One-Subject-Out (LOSO) Cross-Validation. Random K-fold CV
+   will leak a user's personal baseline between train and test folds and give
+   artificially optimistic accuracy.
+
+2. CURRENT MODELS — HOW SUITABLE ARE THEY?
+   - Regularized Hierarchical Bayesian Model (your current approach):
+     HIGHLY SUITABLE. It directly solves both core problems in this data:
+     (1) user random intercepts handle personal CR-10 baselines, and
+     (2) L2/Horseshoe shrinkage handles the extreme VIF (100-200) among APDF,
+     EIndex, and MDF features, while giving calibrated uncertainty intervals.
+   - Standard Random Forest (unconstrained):
+     MODERATE/LOW SUITABILITY on 361 rows with 27+ features—tends to overfit
+     subject quirks and cannot extrapolate linear cumulative trends well.
+
+3. OTHER MODELS WORTH TRYING BY TASK:
+   A) Forecasting (predicting CR-10 at t+5 min or delta CR-10):
+      - Linear Mixed-Effects Model (statsmodels MixedLM): Fast, frequentist
+        equivalent to your Bayesian hierarchical model with user random
+        intercepts/slopes.
+      - ElasticNet / Partial Least Squares (PLS): Explicitly handles the
+        extreme APDF/EIndex collinearity while predicting delta CR-10.
+      - Shallow Regularized Gradient Boosting (LightGBM / CatBoost, max_depth=2
+        or 3, Huber or Quantile loss): Good for capturing non-linear fatigue
+        thresholds (e.g., high elapsed_minutes + low gap_frequency) if you
+        keep trees shallow to prevent overfitting.
+
+   B) Classification (High-Strain Alerts, e.g., CR-10 >= 4 or Low/Med/High):
+      - Ordinal Logistic Regression (OrderedModel / mord): Respects that Borg
+        CR-10 is an ordered scale (0 < 1 < ... < 10) rather than unrelated classes.
+      - Calibrated Logistic Regression (with L2 penalty) or Balanced LightGBM:
+        Predicts probability of crossing a strain threshold; evaluate with
+        PR-AUC, F2-score, and Brier score under LOSO.
+
+   C) Preventative Time-to-Event / Survival Modeling:
+      - Cox Proportional Hazards or Weibull AFT (lifelines): Predicts "how many
+        minutes until a user reaches CR-10 >= 4", naturally handling sessions
+        that stop early before high strain is reached.
+================================================================================

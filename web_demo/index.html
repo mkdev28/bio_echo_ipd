@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TensionBudget Web Demo — BLE + Pyodide Pipeline</title>
+  <link rel="stylesheet" href="index.css">
+  <style>
+    .demo-badge { background: rgba(188,19,254,0.18); border: 1px solid #bc13fe; color: #e879f9; padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; }
+    .lag-badge { background: rgba(245,158,11,0.18); border: 1px solid #f59e0b; color: #fbbf24; padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; display: none; }
+    .lag-badge.active { display: inline-block; }
+    .file-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
+    .epoch-table-wrap { overflow-x: auto; margin-top: 12px; }
+    table.epoch-table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 0.78rem; }
+    table.epoch-table th, table.epoch-table td { border-bottom: 1px solid rgba(255,255,255,0.08); padding: 6px 8px; text-align: left; }
+    table.epoch-table th { color: var(--neon-cyan); }
+    select, input[type="number"], input[type="file"] { background: rgba(15,23,42,0.9); color: #f8fafc; border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; padding: 8px 10px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand-section">
+      <h1>⚡ TensionBudget Mobile Web Demo</h1>
+      <p class="brand-subtitle">Layer 4: Web Bluetooth Protocol v1 + Pyodide (&ge; 0.27.5)</p>
+    </div>
+    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+      <span class="demo-badge" id="badge-demo-mode">DEMO MODE (60s epochs)</span>
+      <span class="lag-badge" id="badge-processing-lag">⚠ PROCESSING LAG</span>
+      <div class="status-puck" id="status-puck">
+        <span class="pulse-dot" id="status-dot"></span>
+        <span id="status-label">Wasm Engine Booting...</span>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Layer 4 Web Bluetooth Connector Deck -->
+    <section class="glass-panel" id="deck-ble">
+      <div class="panel-header">
+        <h2 class="panel-title">📡 Web Bluetooth Connector (XIAO ESP32-C3)</h2>
+        <span class="badge badge-emerald" id="ble-conn-badge">DISCONNECTED</span>
+      </div>
+      <div class="button-group">
+        <button id="btn-ble-connect" class="btn-neon btn-emerald" disabled>📡 Connect BLE</button>
+        <button id="btn-ble-reconnect" class="btn-neon btn-cyan" disabled>🔄 Reconnect</button>
+        <button id="btn-ble-start" class="btn-neon btn-cyan" disabled>▶ START</button>
+        <button id="btn-ble-stop" class="btn-neon btn-disabled" disabled>■ STOP</button>
+        <button id="btn-ble-journal" class="btn-neon btn-purple" disabled>💾 Raw Journal</button>
+      </div>
+      <div class="file-row" style="margin-top: 10px;">
+        <label>Batch N:
+          <input type="number" id="inp-ble-batch" min="1" max="59" value="10" style="width:72px;">
+        </label>
+        <button id="btn-ble-set-batch" class="btn-neon btn-cyan" style="padding:8px 12px;" disabled>Set Batch N</button>
+        <span style="font-size:0.8rem; color:var(--text-muted);" id="lbl-ble-mtu">MTU: - | Mode: -</span>
+      </div>
+      <div class="telemetry-grid">
+        <div class="stat-card">
+          <div class="stat-label">Packet / Sample Rate</div>
+          <div class="stat-value cyan" id="ble-rate">0.0 pkt/s | 0 Hz</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Gaps / Missing Samples</div>
+          <div class="stat-value purple" id="ble-gaps">0 / 0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Battery / Epoch Health</div>
+          <div class="stat-value emerald" id="ble-battery">- | OK</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Layer 3 CSV Replay & Calibration Deck -->
+    <section class="glass-panel" id="deck-replay">
+      <div class="panel-header">
+        <h2 class="panel-title">📼 Recorded Raw CSV Replay (1x / 10x)</h2>
+        <span class="badge badge-cyan">Fallback / Parity</span>
+      </div>
+      <div class="file-row">
+        <input type="file" id="inp-replay-csv" accept=".csv">
+        <label>Epoch (s):
+          <select id="sel-epoch-sec">
+            <option value="60" selected>60 s (Demo)</option>
+            <option value="300">300 s (Prod Parity)</option>
+          </select>
+        </label>
+        <label>Speed:
+          <select id="sel-replay-speed">
+            <option value="1">1x Real-Time (500 Hz)</option>
+            <option value="10" selected>10x Fast Replay</option>
+          </select>
+        </label>
+      </div>
+      <div class="file-row">
+        <label>Calib L: <input type="number" id="inp-calib-l" step="any" value="191.1143586078444" style="width:130px;"></label>
+        <label>Calib R: <input type="number" id="inp-calib-r" step="any" value="386.5550354592249" style="width:130px;"></label>
+      </div>
+      <div class="button-group">
+        <button id="btn-start-replay" class="btn-neon btn-emerald" disabled>▶ Start CSV Replay</button>
+        <button id="btn-fast-parity" class="btn-neon btn-purple" disabled>⚡ Run Batch Parity</button>
+        <button id="btn-simulate-stream" class="btn-neon btn-cyan" disabled>▶ Sim 500Hz</button>
+        <button id="btn-stop-stream" class="btn-neon btn-disabled" disabled>■ Stop</button>
+      </div>
+      <div class="telemetry-grid">
+        <div class="stat-card">
+          <div class="stat-label">Replay Progress</div>
+          <div class="stat-value cyan" id="val-replay-progress">0 / 0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Epochs Completed</div>
+          <div class="stat-value purple" id="val-epochs-count">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Stream Status</div>
+          <div class="stat-value emerald" id="val-stream-status">READY</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Pyodide Wasm DSP Execution Deck -->
+    <section class="glass-panel full-width" id="deck-dsp-engine">
+      <div class="panel-header">
+        <h2 class="panel-title">🧠 Pyodide Wasm DSP Runtime</h2>
+        <span class="badge badge-purple" id="badge-pyodide-ver">Pyodide v0.27.5</span>
+      </div>
+      <div class="telemetry-grid">
+        <div class="stat-card">
+          <div class="stat-label">Cold Start Time</div>
+          <div class="stat-value cyan" id="val-cold-start">- ms</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Last Batch Latency / Queue</div>
+          <div class="stat-value purple" id="val-live-latency">0.0 ms (q=0)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Samples Processed</div>
+          <div class="stat-value emerald" id="val-samples-proc">0</div>
+        </div>
+      </div>
+      <div id="terminal-container">
+        <div class="log-terminal" id="log-terminal">
+          [System Initialization] Booting Pyodide >= 0.27.5 worker...
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Analytics Preview (EpochRunner Live Metrics) -->
+    <section class="glass-panel full-width" id="deck-live-metrics">
+      <div class="panel-header">
+        <h2 class="panel-title">📊 Live Pipeline Output (Unmodified <code>chordspy.tensionbudget</code>)</h2>
+        <span class="badge badge-emerald" id="val-notch-status">Notch: Desktop Live Parity</span>
+      </div>
+      <div class="telemetry-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));">
+        <div class="stat-card"><div class="stat-label">Composite (Display [0..3.25])</div><div class="stat-value cyan" id="m-composite">0.00</div></div>
+        <div class="stat-card"><div class="stat-label">EIndex Live (L / R)</div><div class="stat-value purple" id="m-eindex">0.00 / 0.00</div></div>
+        <div class="stat-card"><div class="stat-label">Short-SUMA Penalty (L / R)</div><div class="stat-value" id="m-suma">0.00 / 0.00</div></div>
+        <div class="stat-card"><div class="stat-label">Asymmetry Index (AI)</div><div class="stat-value emerald" id="m-ai">0.00</div></div>
+        <div class="stat-card"><div class="stat-label">Gaps (L / R)</div><div class="stat-value" id="m-gaps">0 / 0</div></div>
+        <div class="stat-card"><div class="stat-label">MDF Slope Hz/min (L / R)</div><div class="stat-value" id="m-slope">- / -</div></div>
+      </div>
+    </section>
+
+    <!-- Real-Time Dual Channel Visualizer -->
+    <section class="glass-panel full-width" id="deck-visualizer">
+      <div class="panel-header">
+        <h2 class="panel-title">📈 Real-Time Filtered sEMG (Left vs. Right)</h2>
+        <span class="badge badge-emerald">20–240 Hz Bandpass</span>
+      </div>
+      <div style="display: flex; justify-content: space-between; margin-top: 0.5rem; color: var(--neon-cyan); font-family: var(--font-mono); font-size: 0.85rem;">
+        <span>CHANNEL 0 (LEFT TRAPEZIUS)</span>
+        <span id="lbl-left-rms">%RVE: 0.0%</span>
+      </div>
+      <div class="canvas-container">
+        <canvas id="canvas-left" width="1300" height="150"></canvas>
+      </div>
+      <div style="display: flex; justify-content: space-between; margin-top: 1.2rem; color: var(--neon-purple); font-family: var(--font-mono); font-size: 0.85rem;">
+        <span>CHANNEL 1 (RIGHT TRAPEZIUS)</span>
+        <span id="lbl-right-rms">%RVE: 0.0%</span>
+      </div>
+      <div class="canvas-container">
+        <canvas id="canvas-right" width="1300" height="150"></canvas>
+      </div>
+    </section>
+
+    <!-- 38-Column Epoch Output Table -->
+    <section class="glass-panel full-width" id="deck-epochs">
+      <div class="panel-header">
+        <h2 class="panel-title">🧾 Completed 38-Column Epoch Rows</h2>
+        <button id="btn-dl-features" class="btn-neon btn-cyan" style="padding:6px 12px; font-size:0.8rem;">📥 Download _features.csv</button>
+      </div>
+      <div class="epoch-table-wrap">
+        <table class="epoch-table" id="tbl-epochs">
+          <thead>
+            <tr>
+              <th>#</th><th>Min</th><th>Status</th><th>Composite</th><th>EI_L</th><th>EI_R</th>
+              <th>Cum_L</th><th>Cum_R</th><th>SUMA_L</th><th>SUMA_R</th>
+              <th>Gap/m L</th><th>Gap/m R</th><th>AI</th><th>MDF_L</th><th>MDF_R</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Chunk Latency Benchmark (10 & 25 Samples) -->
+    <section class="glass-panel full-width" id="deck-benchmark">
+      <div class="panel-header">
+        <h2 class="panel-title">🚀 Phone / Desktop Chunk Latency Benchmark (10 &amp; 25 Samples)</h2>
+        <span class="badge badge-cyan">Layer 3 Step 7</span>
+      </div>
+      <div class="button-group">
+        <button id="btn-run-benchmark" class="btn-neon btn-purple" disabled>⚡ Run 10 &amp; 25 Sample Benchmark</button>
+      </div>
+      <div class="progress-track" id="benchmark-progress-track">
+        <div class="progress-bar" id="benchmark-progress-bar"></div>
+      </div>
+      <div class="telemetry-grid" id="benchmark-results" style="grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin-top: 1.2rem;">
+        <div class="stat-card"><div class="stat-label">10-Sample (Mean/P95/Max)</div><div class="stat-value cyan" id="bench-10">-</div></div>
+        <div class="stat-card"><div class="stat-label">25-Sample (Mean/P95/Max)</div><div class="stat-value purple" id="bench-25">-</div></div>
+        <div class="stat-card"><div class="stat-label">Cold Start</div><div class="stat-value emerald" id="bench-cold">-</div></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="demo_config.js"></script>
+  <script src="ble_parser.js"></script>
+  <script src="ble_transport.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TensionBudget Layer 2 — BLE Size, Ramp &amp; Bench Probe</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0b1220; color: #e2e8f0; margin: 16px; }
+    h1 { font-size: 1.15rem; margin-bottom: 8px; }
+    h2 { font-size: 0.95rem; margin: 14px 0 6px; color: #94a3b8; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; align-items: center; }
+    button { padding: 10px 14px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #fff; font-weight: 600; cursor: pointer; }
+    button.primary { background: #0284c7; border-color: #38bdf8; }
+    button.warn { background: #b45309; border-color: #f59e0b; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    input { width: 70px; padding: 8px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; margin: 10px 0; }
+    .card { background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 10px; }
+    .label { font-size: 0.72rem; color: #94a3b8; }
+    .val { font-size: 1.05rem; font-weight: 700; font-family: monospace; color: #38bdf8; }
+    .ok { color: #34d399; }
+    .bad { color: #fb7185; }
+    #log { background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 10px; height: 220px; overflow-y: auto; font-family: monospace; font-size: 0.78rem; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>TensionBudget Layer 2 — Chrome Web Bluetooth Size &amp; Bench Probe</h1>
+  <div class="row">
+    <button id="btnConnect" class="primary">Connect TensionBudget</button>
+    <button id="btnStart" disabled>0x01 START</button>
+    <button id="btnStop" disabled>0x02 STOP</button>
+    <label>Batch N: <input id="inpN" type="number" min="1" max="59" value="10"></label>
+    <button id="btnSetN" disabled>0x04 SET_BATCH_SIZE</button>
+    <button id="btnStatus" disabled>0x06 GET_STATUS</button>
+  </div>
+
+  <h2>Step 2A: Notification Size &amp; Link Continuity</h2>
+  <div class="stats">
+    <div class="card"><div class="label">Last / Max byteLength</div><div class="val" id="vBytes">- / -</div></div>
+    <div class="card"><div class="label">Header N / C</div><div class="val" id="vNC">-</div></div>
+    <div class="card"><div class="label">Packets / Gaps</div><div class="val" id="vPkts">0 / 0</div></div>
+    <div class="card"><div class="label">Rate (Hz)</div><div class="val" id="vRate">-</div></div>
+  </div>
+
+  <h2>Step 2C: Live ADC (0.1 mV) &amp; 60s Bench Capture</h2>
+  <div class="row">
+    <button id="btnCapNoise" disabled>Record 60s Shorted Noise</button>
+    <button id="btnCapShrug" class="warn" disabled>Record 5s Shrug / Calib</button>
+    <button id="btnResetStats" disabled>Reset Peaks</button>
+  </div>
+  <div class="stats">
+    <div class="card"><div class="label">Ch0 (D1) Mean / AC-RMS</div><div class="val" id="vCh0">-</div></div>
+    <div class="card"><div class="label">Ch1 (D2) Mean / AC-RMS</div><div class="val" id="vCh1">-</div></div>
+    <div class="card"><div class="label">Peak (vs 28000 / 2.8V)</div><div class="val" id="vPeak">-</div></div>
+    <div class="card"><div class="label">Noise % of Shrug RMS</div><div class="val" id="vNoisePct">-</div></div>
+  </div>
+  <div id="log"></div>
+
+  <script>
+    const SERVICE_UUID = "716d1e01-5228-4d2e-976a-4f295322f313";
+    const DATA_UUID    = "e82dd823-7faf-4a32-9b86-513a6f48a823";
+    const CTRL_UUID    = "acc73d23-9e5f-48e5-b232-92245e4816cd";
+    const STATUS_UUID  = "78782e38-8b62-4b56-af4b-5ed547eee486";
+    const CLIP_CEIL_DECI_MV = 28000; // ~2.8 V practical linear ceiling on ESP32-C3
+
+    let ctrlChar = null;
+    let pktCount = 0, gapCount = 0, expectedIdx = null;
+    let rateStartMs = null, rateSamples = 0, maxBytes = 0;
+
+    let peak0 = 0, peak1 = 0, prev0 = -1, prev1 = -1, flat0 = 0, flat1 = 0, maxFlat = 0;
+    let win0 = [], win1 = [];
+    let captureMode = null; // "noise" | "shrug" | null
+    let capTargetSamples = 0;
+    let cap0 = [], cap1 = [];
+    let lastNoiseRms = null, lastShrugRms = null;
+
+    const logEl = document.getElementById("log");
+    function log(msg) {
+      const ts = new Date().toISOString().slice(11, 23);
+      logEl.textContent += `[${ts}] ${msg}\n`;
+      if (logEl.textContent.length > 20000) logEl.textContent = logEl.textContent.slice(-14000);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function calcMeanAndAcRms(arr) {
+      if (arr.length === 0) return { mean: 0, acRms: 0 };
+      let sum = 0;
+      for (let i = 0; i < arr.length; i++) sum += arr[i];
+      const mean = sum / arr.length;
+      let sq = 0;
+      for (let i = 0; i < arr.length; i++) {
+        const d = arr[i] - mean;
+        sq += d * d;
+      }
+      return { mean, acRms: Math.sqrt(sq / arr.length) };
+    }
+
+    function updateBenchUi() {
+      const s0 = calcMeanAndAcRms(win0);
+      const s1 = calcMeanAndAcRms(win1);
+      document.getElementById("vCh0").textContent = `${s0.mean.toFixed(0)} / ${s0.acRms.toFixed(1)}`;
+      document.getElementById("vCh1").textContent = `${s1.mean.toFixed(0)} / ${s1.acRms.toFixed(1)}`;
+      const pkEl = document.getElementById("vPeak");
+      const maxPk = Math.max(peak0, peak1);
+      pkEl.textContent = `${peak0} | ${peak1} (flat=${maxFlat})`;
+      pkEl.className = "val " + (maxPk >= CLIP_CEIL_DECI_MV ? "bad" : "ok");
+    }
+
+    function finishCapture() {
+      const s0 = calcMeanAndAcRms(cap0);
+      const s1 = calcMeanAndAcRms(cap1);
+      if (captureMode === "noise") {
+        lastNoiseRms = { ch0: s0.acRms, ch1: s1.acRms };
+        log(`NOISE 60s DONE (${cap0.length} samples): Ch0 mean=${s0.mean.toFixed(1)} AC-RMS=${s0.acRms.toFixed(2)} (0.1mV) | Ch1 mean=${s1.mean.toFixed(1)} AC-RMS=${s1.acRms.toFixed(2)} (0.1mV)`);
+      } else if (captureMode === "shrug") {
+        // Middle 3s of 5s (skip first/last 20%)
+        const skip = Math.floor(cap0.length * 0.2);
+        const mid0 = cap0.slice(skip, cap0.length - skip);
+        const mid1 = cap1.slice(skip, cap1.length - skip);
+        const m0 = calcMeanAndAcRms(mid0);
+        const m1 = calcMeanAndAcRms(mid1);
+        lastShrugRms = { ch0: m0.acRms, ch1: m1.acRms };
+        log(`SHRUG 5s DONE (mid-3s ${mid0.length} samples): Ch0 AC-RMS=${m0.acRms.toFixed(2)} peak=${peak0} | Ch1 AC-RMS=${m1.acRms.toFixed(2)} peak=${peak1}`);
+      }
+      if (lastNoiseRms && lastShrugRms) {
+        const pct0 = (lastNoiseRms.ch0 / Math.max(1e-6, lastShrugRms.ch0)) * 100;
+        const pct1 = (lastNoiseRms.ch1 / Math.max(1e-6, lastShrugRms.ch1)) * 100;
+        document.getElementById("vNoisePct").textContent = `${pct0.toFixed(2)}% | ${pct1.toFixed(2)}%`;
+        log(`NOISE vs CALIB RATIO: Ch0=${pct0.toFixed(2)}% Ch1=${pct1.toFixed(2)}% (compare vs 0.5% SUMA threshold)`);
+      }
+      captureMode = null;
+    }
+
+    document.getElementById("btnConnect").onclick = async () => {
+      try {
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ services: [SERVICE_UUID] }, { namePrefix: "TensionBudget-" }],
+          optionalServices: [SERVICE_UUID]
+        });
+        log(`Selected: ${device.name}`);
+        const server = await device.gatt.connect();
+        const svc = await server.getPrimaryService(SERVICE_UUID);
+        const dataChar = await svc.getCharacteristic(DATA_UUID);
+        ctrlChar = await svc.getCharacteristic(CTRL_UUID);
+        const statusChar = await svc.getCharacteristic(STATUS_UUID);
+
+        statusChar.addEventListener("characteristicvaluechanged", (ev) => {
+          const dv = ev.target.value;
+          const op = dv.getUint8(0), st = dv.getUint8(1), on = dv.getUint8(2), n = dv.getUint8(3);
+          const batt = dv.getUint8(4), mode = dv.getUint8(5), mtu = dv.getUint16(6, true);
+          log(`STATUS op=0x${op.toString(16)} st=${st} stream=${on} N=${n} batt=${batt} mode=${mode} mtu=${mtu}`);
+        });
+        await statusChar.startNotifications();
+
+        dataChar.addEventListener("characteristicvaluechanged", (ev) => {
+          const dv = ev.target.value;
+          const len = dv.byteLength;
+          if (len > maxBytes) maxBytes = len;
+          document.getElementById("vBytes").textContent = `${len} / ${maxBytes}`;
+          if (len < 8) { log(`SHORT PACKET byteLength=${len}`); return; }
+          const ver = dv.getUint8(0);
+          const flags = dv.getUint8(1);
+          const firstIdx = dv.getUint32(2, true);
+          const n = dv.getUint8(6);
+          const c = dv.getUint8(7);
+          const expectedLen = 8 + n * c * 2;
+          document.getElementById("vNC").textContent = `${n} / ${c}`;
+
+          if (pktCount < 5 || len !== expectedLen) {
+            const s0L = dv.getUint16(8, true), s0R = dv.getUint16(10, true);
+            log(`DATA byteLength=${len} (exp=${expectedLen}) ver=${ver} flags=${flags} idx=${firstIdx} N=${n} s0=[${s0L},${s0R}]`);
+          }
+          if (expectedIdx !== null && firstIdx !== expectedIdx) {
+            gapCount++;
+            log(`GAP expected=${expectedIdx} got=${firstIdx} diff=${firstIdx - expectedIdx}`);
+          }
+          expectedIdx = firstIdx + n;
+
+          for (let i = 0; i < n && 8 + i * 4 + 3 < len; i++) {
+            const v0 = dv.getUint16(8 + i * 4, true);
+            const v1 = dv.getUint16(8 + i * 4 + 2, true);
+            if (v0 > peak0) peak0 = v0;
+            if (v1 > peak1) peak1 = v1;
+            flat0 = (v0 === prev0 && v0 >= CLIP_CEIL_DECI_MV) ? flat0 + 1 : 0;
+            flat1 = (v1 === prev1 && v1 >= CLIP_CEIL_DECI_MV) ? flat1 + 1 : 0;
+            if (flat0 > maxFlat) maxFlat = flat0;
+            if (flat1 > maxFlat) maxFlat = flat1;
+            prev0 = v0; prev1 = v1;
+
+            win0.push(v0); win1.push(v1);
+            if (win0.length > 500) { win0.shift(); win1.shift(); }
+
+            if (captureMode) {
+              cap0.push(v0); cap1.push(v1);
+              if (cap0.length >= capTargetSamples) finishCapture();
+            }
+          }
+
+          pktCount++;
+          rateSamples += n;
+          if (!rateStartMs) rateStartMs = performance.now();
+          const dt = (performance.now() - rateStartMs) / 1000;
+          if (dt >= 0.5) {
+            document.getElementById("vRate").textContent = (rateSamples / dt).toFixed(2);
+            updateBenchUi();
+            rateStartMs = performance.now();
+            rateSamples = 0;
+          }
+          document.getElementById("vPkts").textContent = `${pktCount} / ${gapCount}`;
+        });
+        await dataChar.startNotifications();
+
+        ["btnStart", "btnStop", "btnSetN", "btnStatus", "btnCapNoise", "btnCapShrug", "btnResetStats"]
+          .forEach(id => document.getElementById(id).disabled = false);
+        log("Subscribed to Data & Status notifications.");
+      } catch (e) {
+        log(`Error: ${e}`);
+      }
+    };
+
+    document.getElementById("btnStart").onclick = async () => {
+      expectedIdx = null; pktCount = 0; gapCount = 0; rateStartMs = null; rateSamples = 0;
+      await ctrlChar.writeValue(new Uint8Array([0x01]));
+    };
+    document.getElementById("btnStop").onclick = async () => {
+      await ctrlChar.writeValue(new Uint8Array([0x02]));
+    };
+    document.getElementById("btnSetN").onclick = async () => {
+      const n = Math.max(1, Math.min(59, parseInt(document.getElementById("inpN").value, 10) || 10));
+      await ctrlChar.writeValue(new Uint8Array([0x04, n]));
+    };
+    document.getElementById("btnStatus").onclick = async () => {
+      await ctrlChar.writeValue(new Uint8Array([0x06]));
+    };
+    document.getElementById("btnCapNoise").onclick = () => {
+      cap0 = []; cap1 = []; capTargetSamples = 30000; captureMode = "noise";
+      log("Recording 60s shorted-input noise (30,000 samples)...");
+    };
+    document.getElementById("btnCapShrug").onclick = () => {
+      peak0 = 0; peak1 = 0; maxFlat = 0;
+      cap0 = []; cap1 = []; capTargetSamples = 2500; captureMode = "shrug";
+      log("Recording 5s shrug (2,500 samples) — squeeze hard now!");
+    };
+    document.getElementById("btnResetStats").onclick = () => {
+      peak0 = 0; peak1 = 0; maxFlat = 0; updateBenchUi();
+    };
+  </script>
+</body>
+</html>
