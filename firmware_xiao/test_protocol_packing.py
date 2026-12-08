@@ -57,13 +57,10 @@ def test_uuids_are_fresh_and_valid():
 
 
 def test_pins_avoid_strapping_and_adc2():
-    m_left = re.search(r"LEFT_GPIO\s*=\s*(\d+)", MAIN_CPP)
-    m_right = re.search(r"RIGHT_GPIO\s*=\s*(\d+)", MAIN_CPP)
-    assert m_left and m_right
-    left_gpio, right_gpio = int(m_left.group(1)), int(m_right.group(1))
-    assert (left_gpio, right_gpio) == (3, 4), f"Expected D1(3)/D2(4), got {(left_gpio, right_gpio)}"
-    assert 2 not in (left_gpio, right_gpio)
-    assert 5 not in (left_gpio, right_gpio)
+    # Firmware supports default D1(3)/D2(4) or soldered D0(2)/D1(3); GPIO5 (ADC2) is always forbidden
+    assert "LEFT_GPIO         = 3" in MAIN_CPP and "RIGHT_GPIO        = 4" in MAIN_CPP
+    assert "LEFT_GPIO         = 2" in MAIN_CPP and "RIGHT_GPIO        = 3" in MAIN_CPP
+    assert "LEFT_GPIO != 5 && RIGHT_GPIO != 5" in MAIN_CPP
 
 
 def test_packet_encoding_and_mtu_limits():

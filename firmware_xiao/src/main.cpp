@@ -10,17 +10,25 @@
  *                   with automatic hardware-timer fallback.
  *
  * Pin assignment (Seeed Studio XIAO ESP32-C3):
- *   - Left BioAmp EXG Pill OUT  -> D1 (GPIO3 / ADC1_CH3)
- *   - Right BioAmp EXG Pill OUT -> D2 (GPIO4 / ADC1_CH4)
+ *   Default (recommended): Left -> D1 (GPIO3 / ADC1_CH3), Right -> D2 (GPIO4 / ADC1_CH4)
+ *   Soldered hardware (-DUSE_SOLDERED_D0_D1=1):
+ *     - Left BioAmp EXG Pill OUT  -> D0 (GPIO2 / ADC1_CH2)  [strapping pin: verify 20x boot]
+ *     - Right BioAmp EXG Pill OUT -> D1 (GPIO3 / ADC1_CH3)
  *   - Shared BioAmp VCC         -> 3.3V
  *   - Shared BioAmp GND         -> GND
- *   NOTE: GPIO2 (D0, strapping pin) and GPIO5 (D3, ADC2) are intentionally avoided.
+ *   NOTE: GPIO5 (D3, ADC2) is always avoided (ADC2 conflicts with BLE).
  */
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#ifdef USING_NIMBLE_ARDUINO_HEADERS
+#include "nimble/nimble/host/include/host/ble_gatt.h"
+#else
+#include "host/ble_gatt.h"
+#endif
 #include <esp_mac.h>
 #include <esp_adc/adc_continuous.h>
+#include <esp_adc/adc_oneshot.h>
 #include <esp_adc/adc_cali.h>
 #include <esp_adc/adc_cali_scheme.h>
 #include <soc/soc_caps.h>
@@ -34,14 +42,30 @@
 #define TEST_RAMP 1
 #endif
 
+#ifndef USE_SOLDERED_D0_D1
+#define USE_SOLDERED_D0_D1 0
+#endif
+
+// ESP32-C3 adc_continuous + NimBLE stalled into ~65-sample/2s bursts in hardware testing.
+// Default USE_ADC_DMA=0 uses the 500 Hz hardware timer + calibrated adc_oneshot (0-gap 500.0 Hz).
+#ifndef USE_ADC_DMA
+#define USE_ADC_DMA 0
+#endif
+
 // ── Physical Pin & ADC Configuration ────────────────────────────────────────
+#if USE_SOLDERED_D0_D1
+static constexpr int           LEFT_GPIO         = 2;            // XIAO D0 -> GPIO2 (ADC1_CH2, soldered hardware)
+static constexpr int           RIGHT_GPIO        = 3;            // XIAO D1 -> GPIO3 (ADC1_CH3)
+static constexpr adc_channel_t LEFT_ADC_CHANNEL  = ADC_CHANNEL_2;
+static constexpr adc_channel_t RIGHT_ADC_CHANNEL = ADC_CHANNEL_3;
+#else
 static constexpr int           LEFT_GPIO         = 3;            // XIAO D1 -> GPIO3 (ADC1_CH3)
 static constexpr int           RIGHT_GPIO        = 4;            // XIAO D2 -> GPIO4 (ADC1_CH4)
 static constexpr adc_channel_t LEFT_ADC_CHANNEL  = ADC_CHANNEL_3;
 static constexpr adc_channel_t RIGHT_ADC_CHANNEL = ADC_CHANNEL_4;
-
 static_assert(LEFT_GPIO != 2 && RIGHT_GPIO != 2, "GPIO2 is a boot strapping pin — use D1/D2");
-static_assert(LEFT_GPIO != 5 && RIGHT_GPIO != 5, "GPIO5 is ADC2 (conflicts with BLE) — use D1/D2");
+#endif
+static_assert(LEFT_GPIO != 5 && RIGHT_GPIO != 5, "GPIO5 is ADC2 (conflicts with BLE) — avoid D3");
 
 static constexpr uint8_t  ADC_OVERSAMPLES        = 4;            // 2000 Hz/ch -> 500 Hz output
 static constexpr uint32_t ADC_DMA_TOTAL_FREQ_HZ  = TB_OUTPUT_RATE_HZ * TB_CHANNEL_COUNT * ADC_OVERSAMPLES; // 4000 Hz
@@ -73,6 +97,7 @@ static SemaphoreHandle_t timerSem         = nullptr;
 static hw_timer_t*       acqTimer         = nullptr;
 
 static adc_continuous_handle_t s_adcHandle     = nullptr;
+static adc_oneshot_unit_handle_t s_oneshotHandle = nullptr;
 static adc_cali_handle_t       s_caliLeft      = nullptr;
 static adc_cali_handle_t       s_caliRight     = nullptr;
 static bool                    s_caliLeftOk    = false;
@@ -84,6 +109,7 @@ static volatile bool     streamingActive  = false;
 static volatile bool     overflowPending  = false;
 static volatile uint16_t negotiatedMtu    = 23;
 static volatile uint8_t  activeBatchSize  = TB_DEFAULT_BATCH_SIZE;
+static volatile bool     userSetBatchSize = false;
 static uint8_t           activeAcqMode    = TEST_RAMP ? TB_ACQ_TEST_RAMP : TB_ACQ_ADC_TIMER_FALLBACK;
 
 static uint32_t          txSampleIndex    = 0;
@@ -165,21 +191,27 @@ static void sendStatusNotification(uint8_t opcode, uint8_t statusCode, bool noti
 // ── NimBLE Server & Characteristic Callbacks ────────────────────────────────
 class TBServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo) override {
-    bleConnected  = true;
-    negotiatedMtu = connInfo.getMTU();
-    uint8_t maxN  = tb_max_batch_for_mtu(negotiatedMtu);
+    bleConnected     = true;
+    userSetBatchSize = false;
+    negotiatedMtu    = connInfo.getMTU();
+    uint8_t maxN     = tb_max_batch_for_mtu(negotiatedMtu);
     if (activeBatchSize > maxN) {
       activeBatchSize = maxN;
     }
-    Serial.printf("[BLE] Connected handle=%u MTU=%u maxN=%u\n",
-                  connInfo.getConnHandle(), negotiatedMtu, maxN);
+    // Initiate peripheral-side MTU exchange so Web Bluetooth (which has no requestMtu() API)
+    // can negotiate up from default 23 B (20 B payload) to TB_TARGET_ATT_MTU (247 B).
+    int mtuRc = ble_gattc_exchange_mtu(connInfo.getConnHandle(), nullptr, nullptr);
+    Serial.printf("[BLE] Connected handle=%u MTU=%u maxN=%u exchange_mtu_rc=%d\n",
+                  connInfo.getConnHandle(), negotiatedMtu, maxN, mtuRc);
     sendStatusNotification(0x00, TB_STATUS_OK, false);
   }
 
   void onDisconnect(NimBLEServer* server, NimBLEConnInfo& connInfo, int reason) override {
-    bleConnected    = false;
-    dataSubscribed  = false;
-    streamingActive = false;
+    bleConnected     = false;
+    dataSubscribed   = false;
+    streamingActive  = false;
+    userSetBatchSize = false;
+    activeBatchSize  = TB_DEFAULT_BATCH_SIZE;
     resetStreamBuffers();
     Serial.printf("[BLE] Disconnected reason=%d — restarting advertising\n", reason);
     NimBLEDevice::getAdvertising()->start();
@@ -188,7 +220,9 @@ class TBServerCallbacks : public NimBLEServerCallbacks {
   void onMTUChange(uint16_t MTU, NimBLEConnInfo& connInfo) override {
     negotiatedMtu = MTU;
     uint8_t maxN  = tb_max_batch_for_mtu(MTU);
-    if (activeBatchSize > maxN) {
+    if (!userSetBatchSize) {
+      activeBatchSize = (TB_DEFAULT_BATCH_SIZE <= maxN) ? TB_DEFAULT_BATCH_SIZE : maxN;
+    } else if (activeBatchSize > maxN) {
       activeBatchSize = maxN;
     }
     Serial.printf("[BLE] MTU updated to %u (maxN=%u, activeN=%u)\n",
@@ -243,7 +277,7 @@ class TBControlCallbacks : public NimBLECharacteristicCallbacks {
         return;
       }
       activeBatchSize = reqN;
-      txBatchFill = 0;
+      userSetBatchSize = true;
       Serial.printf("[CTRL] SET_BATCH_SIZE N=%u (pkt=%u bytes)\n",
                     activeBatchSize,
                     static_cast<unsigned>(TB_PACKET_HEADER_BYTES + activeBatchSize * TB_BYTES_PER_SAMPLE_ALL));
@@ -257,61 +291,7 @@ class TBControlCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
-// ── Hardware Timer Acquisition (TEST_RAMP or ADC Fallback) ──────────────────
-void IRAM_ATTR onAcqTimerISR() {
-  BaseType_t woken = pdFALSE;
-  xSemaphoreGiveFromISR(timerSem, &woken);
-  if (woken == pdTRUE) {
-    portYIELD_FROM_ISR();
-  }
-}
-
-static uint16_t readOversampledTimerDeciMv(uint8_t pin) {
-  (void)analogReadMilliVolts(pin); // Dummy read after MUX switch to bleed S&H cap
-  uint32_t sumMv = 0;
-  for (uint8_t i = 0; i < ADC_OVERSAMPLES; ++i) {
-    sumMv += analogReadMilliVolts(pin);
-  }
-  return clampDeciMv(static_cast<int32_t>((sumMv * 10UL + (ADC_OVERSAMPLES / 2)) / ADC_OVERSAMPLES));
-}
-
-static void timerAcqTask(void* arg) {
-  (void)arg;
-  for (;;) {
-    if (xSemaphoreTake(timerSem, portMAX_DELAY) == pdTRUE) {
-      if (!streamingActive) {
-        continue;
-      }
-      BilateralSample s;
-#if TEST_RAMP
-      s.ch0 = static_cast<uint16_t>(rampCounter & 0xFFFFU);
-      s.ch1 = static_cast<uint16_t>((rampCounter + 1000U) & 0xFFFFU);
-      rampCounter++;
-#else
-      s.ch0 = readOversampledTimerDeciMv(LEFT_GPIO);
-      s.ch1 = readOversampledTimerDeciMv(RIGHT_GPIO);
-#endif
-      pushSampleToQueue(s);
-    }
-  }
-}
-
-static void startTimerAcquisition() {
-  if (!TEST_RAMP) {
-    analogReadResolution(12);
-    analogSetAttenuation(ADC_11db);
-    pinMode(LEFT_GPIO, INPUT);
-    pinMode(RIGHT_GPIO, INPUT);
-  }
-  timerSem = xSemaphoreCreateBinary();
-  xTaskCreate(timerAcqTask, "tb_timer_acq", 3072, nullptr, 5, nullptr);
-
-  acqTimer = timerBegin(1000000); // 1 MHz tick -> 1 us resolution
-  timerAttachInterrupt(acqTimer, &onAcqTimerISR);
-  timerAlarm(acqTimer, TB_SAMPLE_INTERVAL_US, true, 0); // 2000 us = 500 Hz
-}
-
-// ── Continuous ADC DMA Acquisition (Step 2B Primary) ────────────────────────
+// ── Shared ADC Calibration & Oneshot Setup ─────────────────────────────────
 #if !TEST_RAMP
 static bool initAdcCalibration(adc_channel_t ch, adc_cali_handle_t* outHandle) {
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
@@ -343,6 +323,105 @@ static inline int32_t rawToMillivolts(adc_channel_t ch, uint32_t raw) {
   // Linear fallback if eFuse curve-fitting calibration is unavailable
   return static_cast<int32_t>((raw * 3100UL) / 4095UL);
 }
+
+static bool initOneshotAdc() {
+  adc_oneshot_unit_init_cfg_t unitCfg = {};
+  unitCfg.unit_id  = ADC_UNIT_1;
+  unitCfg.ulp_mode = ADC_ULP_MODE_DISABLE;
+  if (adc_oneshot_new_unit(&unitCfg, &s_oneshotHandle) != ESP_OK) {
+    s_oneshotHandle = nullptr;
+    return false;
+  }
+
+  adc_oneshot_chan_cfg_t chanCfg = {};
+  chanCfg.atten    = TB_ADC_ATTEN;
+  chanCfg.bitwidth = ADC_BITWIDTH_12;
+  if (adc_oneshot_config_channel(s_oneshotHandle, LEFT_ADC_CHANNEL, &chanCfg) != ESP_OK ||
+      adc_oneshot_config_channel(s_oneshotHandle, RIGHT_ADC_CHANNEL, &chanCfg) != ESP_OK) {
+    adc_oneshot_del_unit(s_oneshotHandle);
+    s_oneshotHandle = nullptr;
+    return false;
+  }
+
+  s_caliLeftOk  = initAdcCalibration(LEFT_ADC_CHANNEL, &s_caliLeft);
+  s_caliRightOk = initAdcCalibration(RIGHT_ADC_CHANNEL, &s_caliRight);
+  return true;
+}
+#endif
+
+// ── Hardware Timer Acquisition (TEST_RAMP or Calibrated Oneshot Timer) ──────
+void IRAM_ATTR onAcqTimerISR() {
+  BaseType_t woken = pdFALSE;
+  xSemaphoreGiveFromISR(timerSem, &woken);
+  if (woken == pdTRUE) {
+    portYIELD_FROM_ISR();
+  }
+}
+
+#if !TEST_RAMP
+static uint16_t readOversampledTimerDeciMv(adc_channel_t ch, uint8_t fallbackPin) {
+  if (s_oneshotHandle != nullptr) {
+    int raw = 0;
+    (void)adc_oneshot_read(s_oneshotHandle, ch, &raw); // Dummy read after MUX switch to bleed S&H cap
+    int32_t sumMv = 0;
+    for (uint8_t i = 0; i < ADC_OVERSAMPLES; ++i) {
+      if (adc_oneshot_read(s_oneshotHandle, ch, &raw) == ESP_OK && raw >= 0) {
+        sumMv += rawToMillivolts(ch, static_cast<uint32_t>(raw));
+      }
+    }
+    return clampDeciMv((sumMv * 10 + (ADC_OVERSAMPLES / 2)) / ADC_OVERSAMPLES);
+  }
+
+  (void)analogReadMilliVolts(fallbackPin);
+  uint32_t sumMv = 0;
+  for (uint8_t i = 0; i < ADC_OVERSAMPLES; ++i) {
+    sumMv += analogReadMilliVolts(fallbackPin);
+  }
+  return clampDeciMv(static_cast<int32_t>((sumMv * 10UL + (ADC_OVERSAMPLES / 2)) / ADC_OVERSAMPLES));
+}
+#endif
+
+static void timerAcqTask(void* arg) {
+  (void)arg;
+  for (;;) {
+    if (xSemaphoreTake(timerSem, portMAX_DELAY) == pdTRUE) {
+      if (!streamingActive) {
+        continue;
+      }
+      BilateralSample s;
+#if TEST_RAMP
+      s.ch0 = static_cast<uint16_t>(rampCounter & 0xFFFFU);
+      s.ch1 = static_cast<uint16_t>((rampCounter + 1000U) & 0xFFFFU);
+      rampCounter++;
+#else
+      s.ch0 = readOversampledTimerDeciMv(LEFT_ADC_CHANNEL, LEFT_GPIO);
+      s.ch1 = readOversampledTimerDeciMv(RIGHT_ADC_CHANNEL, RIGHT_GPIO);
+#endif
+      pushSampleToQueue(s);
+    }
+  }
+}
+
+static void startTimerAcquisition() {
+#if !TEST_RAMP
+  if (!initOneshotAdc()) {
+    Serial.println("[ADC] adc_oneshot init failed — using Arduino analogReadMilliVolts fallback");
+    analogReadResolution(12);
+    analogSetAttenuation(ADC_11db);
+    pinMode(LEFT_GPIO, INPUT);
+    pinMode(RIGHT_GPIO, INPUT);
+  }
+#endif
+  timerSem = xSemaphoreCreateBinary();
+  xTaskCreate(timerAcqTask, "tb_timer_acq", 4096, nullptr, 5, nullptr);
+
+  acqTimer = timerBegin(1000000); // 1 MHz tick -> 1 us resolution
+  timerAttachInterrupt(acqTimer, &onAcqTimerISR);
+  timerAlarm(acqTimer, TB_SAMPLE_INTERVAL_US, true, 0); // 2000 us = 500 Hz
+}
+
+// ── Continuous ADC DMA Acquisition (Optional via -DUSE_ADC_DMA=1) ───────────
+#if !TEST_RAMP && USE_ADC_DMA
 
 static void adcDmaTask(void* arg) {
   (void)arg;
@@ -498,8 +577,14 @@ static void setupBLE(const char* deviceName) {
   sendStatusNotification(0x00, TB_STATUS_OK, false);
 
   NimBLEAdvertising* pAdv = NimBLEDevice::getAdvertising();
-  pAdv->addServiceUUID(TB_SERVICE_UUID);
-  pAdv->setName(deviceName);
+  NimBLEAdvertisementData advData;
+  advData.setFlags(0x06); // General Discoverable + BR/EDR Not Supported
+  advData.addServiceUUID(TB_SERVICE_UUID);
+  pAdv->setAdvertisementData(advData);
+
+  NimBLEAdvertisementData scanData;
+  scanData.setName(deviceName);
+  pAdv->setScanResponseData(scanData);
   pAdv->enableScanResponse(true);
   pAdv->start();
 }
@@ -518,7 +603,7 @@ void setup() {
 #if TEST_RAMP
   activeAcqMode = TB_ACQ_TEST_RAMP;
   startTimerAcquisition();
-#else
+#elif USE_ADC_DMA
   if (startAdcDmaAcquisition()) {
     activeAcqMode = TB_ACQ_ADC_DMA;
   } else {
@@ -526,6 +611,9 @@ void setup() {
     activeAcqMode = TB_ACQ_ADC_TIMER_FALLBACK;
     startTimerAcquisition();
   }
+#else
+  activeAcqMode = TB_ACQ_ADC_TIMER_FALLBACK;
+  startTimerAcquisition();
 #endif
 
   setupBLE(deviceName);
@@ -536,12 +624,12 @@ void setup() {
   Serial.printf(" Service UUID: %s\n", TB_SERVICE_UUID);
   Serial.printf(" Acq Mode    : %s (SOC ADC limits %u..%u Hz)\n",
                 activeAcqMode == TB_ACQ_TEST_RAMP ? "TEST_RAMP" :
-                (activeAcqMode == TB_ACQ_ADC_DMA ? "ADC_DMA (4000 Hz -> 4x avg)" : "ADC_TIMER_FALLBACK"),
+                (activeAcqMode == TB_ACQ_ADC_DMA ? "ADC_DMA (4000 Hz -> 4x avg)" : "ADC_TIMER_ONESHOT (500 Hz x 4x avg)"),
                 static_cast<unsigned>(SOC_ADC_SAMPLE_FREQ_THRES_LOW),
                 static_cast<unsigned>(SOC_ADC_SAMPLE_FREQ_THRES_HIGH));
-  Serial.printf(" Pins        : Left=D1(GPIO%d/CH%d) Right=D2(GPIO%d/CH%d)\n",
-                LEFT_GPIO, static_cast<int>(LEFT_ADC_CHANNEL),
-                RIGHT_GPIO, static_cast<int>(RIGHT_ADC_CHANNEL));
+  Serial.printf(" Pins        : Left=%s(GPIO%d/CH%d) Right=%s(GPIO%d/CH%d)\n",
+                USE_SOLDERED_D0_D1 ? "D0" : "D1", LEFT_GPIO, static_cast<int>(LEFT_ADC_CHANNEL),
+                USE_SOLDERED_D0_D1 ? "D1" : "D2", RIGHT_GPIO, static_cast<int>(RIGHT_ADC_CHANNEL));
   Serial.printf(" Batch N     : %u (%u bytes/packet)\n",
                 activeBatchSize,
                 static_cast<unsigned>(TB_PACKET_HEADER_BYTES + activeBatchSize * TB_BYTES_PER_SAMPLE_ALL));
@@ -551,35 +639,38 @@ void setup() {
 }
 
 void loop() {
-  // Drain samples from queue and emit BLE notifications of activeBatchSize (N)
+  // Drain samples from queue and emit BLE notifications of activeBatchSize (N).
+  // Block up to 5 ms on empty queue so FreeRTOS IDLE & NimBLE tasks never starve.
   if (bleConnected && dataSubscribed && streamingActive) {
     BilateralSample s;
-    while (xQueueReceive(sampleQueue, &s, 0) == pdTRUE) {
-      if (txBatchFill == 0) {
-        txBatchFirstIdx = txSampleIndex;
-      }
-      txBatchBuf[txBatchFill++] = s;
-      txSampleIndex++;
-
-      const uint8_t targetN = activeBatchSize;
-      if (txBatchFill >= targetN) {
-        uint8_t flags = 0;
-        if (overflowPending) {
-          flags |= TB_FLAG_DEVICE_OVERFLOW;
-          overflowPending = false;
+    if (xQueueReceive(sampleQueue, &s, pdMS_TO_TICKS(5)) == pdTRUE) {
+      do {
+        if (txBatchFill == 0) {
+          txBatchFirstIdx = txSampleIndex;
         }
-        const uint8_t batt = readBatteryPercent();
-        if (batt != 255 && batt < 20) {
-          flags |= TB_FLAG_LOW_BATTERY;
-        }
+        txBatchBuf[txBatchFill++] = s;
+        txSampleIndex++;
 
-        const size_t pktLen = tb_encode_packet(
-            txPacketBuf, flags, txBatchFirstIdx, txBatchBuf, txBatchFill);
-        pDataChar->setValue(txPacketBuf, pktLen);
-        pDataChar->notify();
-        dbgNotifsSent++;
-        txBatchFill = 0;
-      }
+        const uint8_t targetN = activeBatchSize;
+        if (txBatchFill >= targetN) {
+          uint8_t flags = 0;
+          if (overflowPending) {
+            flags |= TB_FLAG_DEVICE_OVERFLOW;
+            overflowPending = false;
+          }
+          const uint8_t batt = readBatteryPercent();
+          if (batt != 255 && batt < 20) {
+            flags |= TB_FLAG_LOW_BATTERY;
+          }
+
+          const size_t pktLen = tb_encode_packet(
+              txPacketBuf, flags, txBatchFirstIdx, txBatchBuf, txBatchFill);
+          pDataChar->setValue(txPacketBuf, pktLen);
+          pDataChar->notify();
+          dbgNotifsSent++;
+          txBatchFill = 0;
+        }
+      } while (xQueueReceive(sampleQueue, &s, 0) == pdTRUE);
     }
   } else {
     vTaskDelay(pdMS_TO_TICKS(5));
@@ -604,7 +695,4 @@ void loop() {
     dbgNotifsSent      = 0;
     lastDiagMs         = nowMs;
   }
-
-  // Small yield to keep NimBLE & idle watchdog happy
-  taskYIELD();
 }

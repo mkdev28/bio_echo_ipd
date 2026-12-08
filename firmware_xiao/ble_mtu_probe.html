@@ -49,8 +49,8 @@
     <button id="btnResetStats" disabled>Reset Peaks</button>
   </div>
   <div class="stats">
-    <div class="card"><div class="label">Ch0 (D1) Mean / AC-RMS</div><div class="val" id="vCh0">-</div></div>
-    <div class="card"><div class="label">Ch1 (D2) Mean / AC-RMS</div><div class="val" id="vCh1">-</div></div>
+    <div class="card"><div class="label">Ch0 (D0 Left) Mean / AC-RMS</div><div class="val" id="vCh0">-</div></div>
+    <div class="card"><div class="label">Ch1 (D1 Right) Mean / AC-RMS</div><div class="val" id="vCh1">-</div></div>
     <div class="card"><div class="label">Peak (vs 28000 / 2.8V)</div><div class="val" id="vPeak">-</div></div>
     <div class="card"><div class="label">Noise % of Shrug RMS</div><div class="val" id="vNoisePct">-</div></div>
   </div>
@@ -73,6 +73,7 @@
     let capTargetSamples = 0;
     let cap0 = [], cap1 = [];
     let lastNoiseRms = null, lastShrugRms = null;
+    let boundStatusChar = null, boundDataChar = null;
 
     const logEl = document.getElementById("log");
     function log(msg) {
@@ -131,6 +132,70 @@
       captureMode = null;
     }
 
+    function onStatusNotify(ev) {
+      const dv = ev.target.value;
+      const op = dv.getUint8(0), st = dv.getUint8(1), on = dv.getUint8(2), n = dv.getUint8(3);
+      const batt = dv.getUint8(4), mode = dv.getUint8(5), mtu = dv.getUint16(6, true);
+      log(`STATUS op=0x${op.toString(16)} st=${st} stream=${on} N=${n} batt=${batt} mode=${mode} mtu=${mtu}`);
+    }
+
+    function onDataNotify(ev) {
+      const dv = ev.target.value;
+      const len = dv.byteLength;
+      if (len > maxBytes) maxBytes = len;
+      document.getElementById("vBytes").textContent = `${len} / ${maxBytes}`;
+      if (len < 8) { log(`SHORT PACKET byteLength=${len}`); return; }
+      const ver = dv.getUint8(0);
+      const flags = dv.getUint8(1);
+      const firstIdx = dv.getUint32(2, true);
+      const n = dv.getUint8(6);
+      const c = dv.getUint8(7);
+      const expectedLen = 8 + n * c * 2;
+      document.getElementById("vNC").textContent = `${n} / ${c}`;
+
+      if (pktCount < 5 || len !== expectedLen) {
+        const s0L = dv.getUint16(8, true), s0R = dv.getUint16(10, true);
+        log(`DATA byteLength=${len} (exp=${expectedLen}) ver=${ver} flags=${flags} idx=${firstIdx} N=${n} s0=[${s0L},${s0R}]`);
+      }
+      if (expectedIdx !== null && firstIdx !== expectedIdx) {
+        gapCount++;
+        log(`GAP expected=${expectedIdx} got=${firstIdx} diff=${firstIdx - expectedIdx}`);
+      }
+      expectedIdx = firstIdx + n;
+
+      for (let i = 0; i < n && 8 + i * 4 + 3 < len; i++) {
+        const v0 = dv.getUint16(8 + i * 4, true);
+        const v1 = dv.getUint16(8 + i * 4 + 2, true);
+        if (v0 > peak0) peak0 = v0;
+        if (v1 > peak1) peak1 = v1;
+        flat0 = (v0 === prev0 && v0 >= CLIP_CEIL_DECI_MV) ? flat0 + 1 : 0;
+        flat1 = (v1 === prev1 && v1 >= CLIP_CEIL_DECI_MV) ? flat1 + 1 : 0;
+        if (flat0 > maxFlat) maxFlat = flat0;
+        if (flat1 > maxFlat) maxFlat = flat1;
+        prev0 = v0; prev1 = v1;
+
+        win0.push(v0); win1.push(v1);
+        if (win0.length > 500) { win0.shift(); win1.shift(); }
+
+        if (captureMode) {
+          cap0.push(v0); cap1.push(v1);
+          if (cap0.length >= capTargetSamples) finishCapture();
+        }
+      }
+
+      pktCount++;
+      rateSamples += n;
+      if (!rateStartMs) rateStartMs = performance.now();
+      const dt = (performance.now() - rateStartMs) / 1000;
+      if (dt >= 0.5) {
+        document.getElementById("vRate").textContent = (rateSamples / dt).toFixed(2);
+        updateBenchUi();
+        rateStartMs = performance.now();
+        rateSamples = 0;
+      }
+      document.getElementById("vPkts").textContent = `${pktCount} / ${gapCount}`;
+    }
+
     document.getElementById("btnConnect").onclick = async () => {
       try {
         const device = await navigator.bluetooth.requestDevice({
@@ -138,76 +203,27 @@
           optionalServices: [SERVICE_UUID]
         });
         log(`Selected: ${device.name}`);
+        expectedIdx = null; pktCount = 0; gapCount = 0; rateStartMs = null; rateSamples = 0;
         const server = await device.gatt.connect();
         const svc = await server.getPrimaryService(SERVICE_UUID);
         const dataChar = await svc.getCharacteristic(DATA_UUID);
         ctrlChar = await svc.getCharacteristic(CTRL_UUID);
         const statusChar = await svc.getCharacteristic(STATUS_UUID);
 
-        statusChar.addEventListener("characteristicvaluechanged", (ev) => {
-          const dv = ev.target.value;
-          const op = dv.getUint8(0), st = dv.getUint8(1), on = dv.getUint8(2), n = dv.getUint8(3);
-          const batt = dv.getUint8(4), mode = dv.getUint8(5), mtu = dv.getUint16(6, true);
-          log(`STATUS op=0x${op.toString(16)} st=${st} stream=${on} N=${n} batt=${batt} mode=${mode} mtu=${mtu}`);
-        });
+        if (boundStatusChar && boundStatusChar !== statusChar) {
+          boundStatusChar.removeEventListener("characteristicvaluechanged", onStatusNotify);
+        }
+        statusChar.removeEventListener("characteristicvaluechanged", onStatusNotify);
+        statusChar.addEventListener("characteristicvaluechanged", onStatusNotify);
+        boundStatusChar = statusChar;
         await statusChar.startNotifications();
 
-        dataChar.addEventListener("characteristicvaluechanged", (ev) => {
-          const dv = ev.target.value;
-          const len = dv.byteLength;
-          if (len > maxBytes) maxBytes = len;
-          document.getElementById("vBytes").textContent = `${len} / ${maxBytes}`;
-          if (len < 8) { log(`SHORT PACKET byteLength=${len}`); return; }
-          const ver = dv.getUint8(0);
-          const flags = dv.getUint8(1);
-          const firstIdx = dv.getUint32(2, true);
-          const n = dv.getUint8(6);
-          const c = dv.getUint8(7);
-          const expectedLen = 8 + n * c * 2;
-          document.getElementById("vNC").textContent = `${n} / ${c}`;
-
-          if (pktCount < 5 || len !== expectedLen) {
-            const s0L = dv.getUint16(8, true), s0R = dv.getUint16(10, true);
-            log(`DATA byteLength=${len} (exp=${expectedLen}) ver=${ver} flags=${flags} idx=${firstIdx} N=${n} s0=[${s0L},${s0R}]`);
-          }
-          if (expectedIdx !== null && firstIdx !== expectedIdx) {
-            gapCount++;
-            log(`GAP expected=${expectedIdx} got=${firstIdx} diff=${firstIdx - expectedIdx}`);
-          }
-          expectedIdx = firstIdx + n;
-
-          for (let i = 0; i < n && 8 + i * 4 + 3 < len; i++) {
-            const v0 = dv.getUint16(8 + i * 4, true);
-            const v1 = dv.getUint16(8 + i * 4 + 2, true);
-            if (v0 > peak0) peak0 = v0;
-            if (v1 > peak1) peak1 = v1;
-            flat0 = (v0 === prev0 && v0 >= CLIP_CEIL_DECI_MV) ? flat0 + 1 : 0;
-            flat1 = (v1 === prev1 && v1 >= CLIP_CEIL_DECI_MV) ? flat1 + 1 : 0;
-            if (flat0 > maxFlat) maxFlat = flat0;
-            if (flat1 > maxFlat) maxFlat = flat1;
-            prev0 = v0; prev1 = v1;
-
-            win0.push(v0); win1.push(v1);
-            if (win0.length > 500) { win0.shift(); win1.shift(); }
-
-            if (captureMode) {
-              cap0.push(v0); cap1.push(v1);
-              if (cap0.length >= capTargetSamples) finishCapture();
-            }
-          }
-
-          pktCount++;
-          rateSamples += n;
-          if (!rateStartMs) rateStartMs = performance.now();
-          const dt = (performance.now() - rateStartMs) / 1000;
-          if (dt >= 0.5) {
-            document.getElementById("vRate").textContent = (rateSamples / dt).toFixed(2);
-            updateBenchUi();
-            rateStartMs = performance.now();
-            rateSamples = 0;
-          }
-          document.getElementById("vPkts").textContent = `${pktCount} / ${gapCount}`;
-        });
+        if (boundDataChar && boundDataChar !== dataChar) {
+          boundDataChar.removeEventListener("characteristicvaluechanged", onDataNotify);
+        }
+        dataChar.removeEventListener("characteristicvaluechanged", onDataNotify);
+        dataChar.addEventListener("characteristicvaluechanged", onDataNotify);
+        boundDataChar = dataChar;
         await dataChar.startNotifications();
 
         ["btnStart", "btnStop", "btnSetN", "btnStatus", "btnCapNoise", "btnCapShrug", "btnResetStats"]

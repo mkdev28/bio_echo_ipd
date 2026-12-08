@@ -95,7 +95,7 @@ async def run_bench(args):
             if args.mode == "squeeze" and len(ch0) >= 250:
                 a0 = np.asarray(ch0[-250:], dtype=float)
                 a1 = np.asarray(ch1[-250:], dtype=float)
-                print(f"[{elapsed:5.1f}s] Ch0(D1) AC-RMS={np.std(a0):7.2f} | Ch1(D2) AC-RMS={np.std(a1):7.2f} (0.1 mV)")
+                print(f"[{elapsed:5.1f}s] Ch0(Left/D0) AC-RMS={np.std(a0):7.2f} | Ch1(Right/D1) AC-RMS={np.std(a1):7.2f} (0.1 mV)")
             elif int(elapsed) // 10 > last_print:
                 last_print = int(elapsed) // 10
                 print(f"  {elapsed:.0f}/{dur}s | samples={len(ch0)} | gaps={gaps} | maxPkt={max_pkt_len}B")
@@ -114,8 +114,8 @@ async def run_bench(args):
         p1 = preprocess_channel(a1, fs=500)
         bp_rms0 = float(np.sqrt(np.mean(p0["filtered"] ** 2)))
         bp_rms1 = float(np.sqrt(np.mean(p1["filtered"] ** 2)))
-        print(f"Ch0 (D1/GPIO3): mean={np.mean(a0):.1f} | AC-RMS={np.std(a0):.2f} | BP-RMS={bp_rms0:.2f} | peak={int(np.max(a0))}")
-        print(f"Ch1 (D2/GPIO4): mean={np.mean(a1):.1f} | AC-RMS={np.std(a1):.2f} | BP-RMS={bp_rms1:.2f} | peak={int(np.max(a1))}")
+        print(f"Ch0 (Left):  mean={np.mean(a0):.1f} | AC-RMS={np.std(a0):.2f} | BP-RMS={bp_rms0:.2f} | peak={int(np.max(a0))}")
+        print(f"Ch1 (Right): mean={np.mean(a1):.1f} | AC-RMS={np.std(a1):.2f} | BP-RMS={bp_rms1:.2f} | peak={int(np.max(a1))}")
 
         if args.mode == "shrug":
             cal0 = compute_reference_rms(a0, fs=500)
