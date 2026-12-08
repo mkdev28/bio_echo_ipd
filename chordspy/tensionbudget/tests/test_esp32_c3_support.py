@@ -235,6 +235,66 @@ class TestStartLslStreamESP32C3:
         assert "1650.0" in lines[-2] and "1420.0" in lines[-2]
         assert "1710.0" in lines[-1] and "1390.0" in lines[-1]
 
+    def test_open_serial_port_disables_dtr_rts_before_open(self, bridge, monkeypatch):
+        events = []
+
+        class _DeferredSerial:
+            def __init__(self):
+                self.port = None
+                self.baudrate = None
+                self.timeout = None
+                self._dtr = True
+                self._rts = True
+
+            @property
+            def dtr(self):
+                return self._dtr
+
+            @dtr.setter
+            def dtr(self, val):
+                self._dtr = val
+                events.append(("dtr", val))
+
+            @property
+            def rts(self):
+                return self._rts
+
+            @rts.setter
+            def rts(self, val):
+                self._rts = val
+                events.append(("rts", val))
+
+            def open(self):
+                events.append(("open", self._dtr, self._rts))
+
+        monkeypatch.setattr(bridge.serial, "Serial", _DeferredSerial)
+        ser = bridge.open_serial_port("COM14", 230400, non_resetting=True)
+        assert ser.port == "COM14"
+        assert ("open", False, False) in events
+
+    def test_connect_board_recovers_from_usb_boot(self, bridge, monkeypatch):
+        class _UsbBootSerial(_FakeSerialStream):
+            def __init__(self, port, baudrate=230400, timeout=0.5):
+                super().__init__(port, baudrate=baudrate, timeout=timeout, rx_chunks=[b"boot:0x0 (USB_BOOT)\r\nwait usb download\r\n"])
+                self.dtr = True
+                self.rts = True
+
+            def __setattr__(self, name, value):
+                super().__setattr__(name, value)
+                if name == "rts" and value is False and getattr(self, "dtr", True) is False:
+                    # Simulate board booting from flash after clean RTS reset pulse
+                    self._rx.extend(b"1620,1410\r\n1630,1415\r\n")
+
+        monkeypatch.setattr(bridge.serial, "Serial", lambda port, baudrate, timeout: _UsbBootSerial(port, baudrate, timeout))
+        monkeypatch.setattr(bridge.time, "sleep", lambda _: None)
+
+        res = bridge.connect_board("COM14", baudrates=[230400], port_hint="ESP32-C3")
+        assert res is not None
+        ser, info = res
+        assert info["board"] == "ESP32-C3"
+        assert info["num_channels"] == 2
+        ser.close()
+
 
 class TestChordsBLEESP32C3:
     def test_ble_unpacks_dual_channel_esp32c3_and_detects_drops(self):
@@ -299,6 +359,16 @@ class TestChordsBLEESP32C3:
         assert len(received) == 5
         assert received[0] == ([2030.0, 827.0], None)
         assert received[4] == ([1964.0, 826.0], None)
+
+    def test_ble_last_device_cache_roundtrip(self, tmp_path, monkeypatch):
+        mod = _load_module_from_path("real_chords_ble_cache", "chordspy/chords_ble.py")
+        Chords_BLE = mod.Chords_BLE
+        monkeypatch.setattr(Chords_BLE, "CACHE_PATH", tmp_path / "ble_cache.json")
+
+        assert Chords_BLE.get_last_device() is None
+        Chords_BLE.save_last_device("44:B1:76:5E:FD:92", "TB-ESP32C3")
+        cached = Chords_BLE.get_last_device()
+        assert cached == {"address": "44:B1:76:5E:FD:92", "name": "TB-ESP32C3"}
 
 
 class TestChordsUSBPlainText:
@@ -393,4 +463,23 @@ class TestTensionBudgetAppSingleChannelSupport:
         win.update_loop()
         assert np.allclose(win.raw_left[-3:], [1578.0, 1600.0, 1620.0])
         assert np.allclose(win.raw_right[-3:], [760.0, 790.0, 810.0])
+        assert len(win._direct_samples) == 0
+
+    def test_embedded_usb_direct_mode_drains_separate_channels(self):
+        try:
+            from PyQt5.QtWidgets import QApplication
+            from chordspy.tensionbudget_app import TensionBudgetApp
+        except ImportError as e:
+            pytest.skip(f"Skipping PyQt5 test: {e}")
+
+        _ = QApplication.instance() or QApplication([])
+        win = TensionBudgetApp()
+        win.mode = "live"
+        win.stream_active = True
+        win._direct_mode = "usb"
+        win._direct_samples.extend([(1650.0, 1410.0), (1665.0, 1425.0)])
+
+        win.update_loop()
+        assert np.allclose(win.raw_left[-2:], [1650.0, 1665.0])
+        assert np.allclose(win.raw_right[-2:], [1410.0, 1425.0])
         assert len(win._direct_samples) == 0
