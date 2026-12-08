@@ -128,10 +128,13 @@ class TensionBudgetApp(QMainWindow):
         self.resolution_bits = self.cfg.TARGET_RESOLUTION_BITS
         self.detected_board = self.cfg.TARGET_BOARD
         self.channels_mode = "dual_boards"
-        self._direct_mode = None          # None (LSL) or "ble" (embedded Chords_BLE)
+        self._direct_mode = None          # None (LSL), "ble", or "usb" (embedded hardware)
         self._direct_samples = deque(maxlen=4096)
         self._embedded_ble_client = None
         self._embedded_ble_thread = None
+        self._embedded_usb_ser = None
+        self._embedded_usb_thread = None
+        self._embedded_usb_running = False
         self._embedded_outlet = None
         
         # Buffers: 10-second rolling window for live plotting (5000 samples @ 500 Hz)
@@ -531,6 +534,12 @@ class TensionBudgetApp(QMainWindow):
                 else:
                     # Auto-connect directly via Bluetooth BLE (ESP32-C3 / TRAPEZIUS_EMG)
                     ok, err_msg = self._connect_embedded_ble()
+                    if not ok and not use_direct_ble_only:
+                        # Fallback to direct USB serial (e.g. COM14 ESP32-C3)
+                        usb_ok, usb_err = self._connect_embedded_usb()
+                        if usb_ok:
+                            return
+                        err_msg = f"BLE: {err_msg}\nUSB: {usb_err}"
                     if not ok:
                         # If user clicked Direct BLE while start_lsl_stream.py is already streaming over LSL, use that LSL stream
                         if use_direct_ble_only and pylsl is not None:
@@ -541,14 +550,14 @@ class TensionBudgetApp(QMainWindow):
                         QMessageBox.warning(
                             self,
                             "Device / Stream Not Found",
-                            f"No active LSL stream or ESP32-C3 Bluetooth BLE device could be connected.\n\n"
-                            f"Details: {err_msg}\n\n"
+                            f"No active LSL stream, ESP32-C3 BLE, or USB device could be connected.\n\n"
+                            f"{err_msg}\n\n"
                             "Troubleshooting:\n"
-                            "• Make sure the ESP32-C3 is powered on and advertising BLE.\n"
-                            "• Close Bluetooth LE Explorer if it is still connected to the board.\n"
-                            "• If start_lsl_stream.py is already running in Terminal 1, use 'Live Stream (Auto LSL / ...)'."
+                            "• Close Arduino IDE / Bluetooth LE Explorer if holding COM14 or BLE.\n"
+                            "• Ensure nothing is pulling pin D9 (GPIO9) to GND at boot.\n"
+                            "• Or start the USB/BLE bridge in Terminal 1: python start_lsl_stream.py"
                         )
-                        self.status_label.setText("Status: No LSL stream or BLE device found.")
+                        self.status_label.setText("Status: No LSL stream, BLE, or USB device found.")
                         return
             else:
                 if self.offline_data is None:
@@ -649,14 +658,22 @@ class TensionBudgetApp(QMainWindow):
 
         devices = scan_state["devices"]
 
-        if not devices:
-            return False, "No TRAPEZIUS_EMG / ESP32-C3 / NPG BLE device found during scan."
+        if devices:
+            chosen = next(
+                (d for d in devices if d.name and any(k in d.name.upper() for k in ("TRAPEZIUS", "TENSIONBUDGET", "ESP32", "TB-"))),
+                devices[0],
+            )
+            target_address = chosen.address
+            target_name = chosen.name or "ESP32-C3"
+            dev_label = f"{target_name} ({target_address})"
+        else:
+            cached = Chords_BLE.get_last_device()
+            if not cached:
+                return False, "No TB-ESP32C3 / TRAPEZIUS_EMG / NPG BLE device found during scan."
+            target_address = cached["address"]
+            target_name = cached.get("name") or "ESP32-C3"
+            dev_label = f"{target_name} ({target_address}, cached)"
 
-        chosen = next(
-            (d for d in devices if d.name and any(k in d.name.upper() for k in ("TRAPEZIUS", "TENSIONBUDGET", "ESP32", "TB-"))),
-            devices[0],
-        )
-        dev_label = f"{chosen.name or 'ESP32-C3'} ({chosen.address})"
         self.status_label.setText(f"Status: Connecting via BLE to {dev_label}...")
         QApplication.processEvents()
 
@@ -695,7 +712,7 @@ class TensionBudgetApp(QMainWindow):
                     pass
 
         ble_client = Chords_BLE(sample_callback=_on_ble_sample)
-        ble_thread = threading.Thread(target=ble_client.connect, args=(chosen.address,), daemon=True)
+        ble_thread = threading.Thread(target=ble_client.connect, args=(target_address,), daemon=True)
         ble_thread.start()
 
         deadline = time.time() + 12.0
@@ -721,7 +738,7 @@ class TensionBudgetApp(QMainWindow):
             self._reconfigure_sampling_rate(500)
 
         self.resolution_bits = 12
-        self.detected_board = chosen.name or "ESP32-C3"
+        self.detected_board = target_name
         self.channels_mode = "single_dual_ch"
         self.plot_left.setYRange(-150, 150)
         self.plot_right.setYRange(-150, 150)
@@ -734,9 +751,114 @@ class TensionBudgetApp(QMainWindow):
         self._start_or_resume_logger(f"Live BLE ({self.detected_board}, 12-bit, single_dual_ch)")
         return True, ""
 
+    def _connect_embedded_usb(self):
+        """Fallback direct USB Serial connection (non-resetting DTR/RTS for ESP32-C3)."""
+        try:
+            import start_lsl_stream as bridge
+        except Exception as e:
+            return False, f"USB bridge helper unavailable: {e}"
+
+        ports = bridge.list_hardware_ports()
+        if not ports:
+            return False, "No USB serial acquisition device detected."
+
+        # Prefer ESP32-C3 / Espressif port if present
+        esp_first = sorted(ports, key=lambda p: 0 if bridge.classify_port_hardware(p) == "ESP32-C3" else 1)
+        target_port = esp_first[0].device
+        hint = bridge.classify_port_hardware(esp_first[0])
+
+        self.status_label.setText(f"Status: Probing USB serial on {target_port}...")
+        QApplication.processEvents()
+
+        try:
+            conn = bridge.connect_board(target_port, port_hint=hint)
+        except Exception as e:
+            return False, f"USB serial error on {target_port}: {e}"
+
+        if not conn:
+            return False, f"Could not open or identify {target_port} (check if Arduino IDE holds the port or board is in USB_BOOT)."
+
+        ser, binfo = conn
+        self._direct_samples.clear()
+        self._embedded_usb_ser = ser
+        self._embedded_usb_running = True
+
+        protocol = binfo.get("protocol", "plain_text")
+        pkt_len = binfo.get("packet_length", 16)
+        num_ch = binfo.get("num_channels", 2)
+        srate = int(binfo.get("sampling_rate", 500))
+        res_bits = int(binfo.get("resolution", 12))
+        left_pin = 0 if protocol == "plain_text" else 2
+        right_pin = 1 if (protocol == "plain_text" and num_ch >= 2) else None
+
+        def _usb_worker():
+            buf = bytearray()
+            while self._embedded_usb_running:
+                try:
+                    waiting = ser.in_waiting or 1
+                except Exception:
+                    waiting = 1
+                try:
+                    raw = ser.read(waiting)
+                except Exception:
+                    break
+                if not raw:
+                    continue
+                buf.extend(raw)
+                if protocol == "plain_text":
+                    while b"\n" in buf:
+                        nl_idx = buf.find(b"\n")
+                        line = bytes(buf[:nl_idx]).decode("utf-8", errors="ignore")
+                        del buf[: nl_idx + 1]
+                        vals = bridge.parse_plain_text_line(line)
+                        if not vals:
+                            continue
+                        l_v = vals[left_pin] if left_pin < len(vals) else vals[0]
+                        r_v = vals[right_pin] if (right_pin is not None and right_pin < len(vals)) else l_v
+                        self._direct_samples.append((l_v, r_v))
+                else:
+                    while len(buf) >= pkt_len:
+                        idx = buf.find(bytes([bridge.SYNC1, bridge.SYNC2]))
+                        if idx == -1:
+                            buf.clear()
+                            break
+                        if len(buf) < idx + pkt_len:
+                            break
+                        pkt = buf[idx : idx + pkt_len]
+                        if pkt[0] == bridge.SYNC1 and pkt[1] == bridge.SYNC2 and pkt[-1] in (bridge.END_BYTE, 0x0D, 0x0A):
+                            val = bridge._extract_binary_sample(pkt, left_pin, num_ch)
+                            if val is not None:
+                                self._direct_samples.append((val, val))
+                            del buf[: idx + pkt_len]
+                        else:
+                            del buf[: idx + 1]
+
+        usb_thread = threading.Thread(target=_usb_worker, daemon=True)
+        usb_thread.start()
+        self._embedded_usb_thread = usb_thread
+        self._direct_mode = "usb"
+
+        if self.sampling_rate != srate:
+            self._reconfigure_sampling_rate(srate)
+        self.resolution_bits = res_bits
+        self.detected_board = binfo.get("board", "ESP32-C3")
+        self.channels_mode = "single_dual_ch" if right_pin is not None else "single_mirrored"
+        y_lim = 150 if res_bits <= 12 else 300
+        self.plot_left.setYRange(-y_lim, y_lim)
+        self.plot_right.setYRange(-y_lim, y_lim)
+        self.plot_left.setTitle(f"Left Upper Trapezius ({self.detected_board} USB {target_port}) — Filtered (Blue) & RMS (Red)")
+        self.plot_right.setTitle(f"Right Upper Trapezius ({self.detected_board} USB {target_port}) — Filtered (Blue) & RMS (Red)")
+
+        self.stream_active = True
+        self.btn_start_stop.setText("Disconnect")
+        self.status_label.setText(f"Status: Connected via USB to {self.detected_board} ({target_port} @ {srate} Hz, {res_bits}-bit)")
+        self._start_or_resume_logger(f"Live USB ({self.detected_board}, {target_port}, {res_bits}-bit)")
+        return True, ""
+
     def _stop_embedded_hardware(self):
-        """Cleanly close any embedded BLE connection started by TensionBudgetApp."""
+        """Cleanly close any embedded BLE or USB connection started by TensionBudgetApp."""
         self._direct_mode = None
+        self._embedded_usb_running = False
         if self._embedded_ble_client is not None:
             try:
                 self._embedded_ble_client.stop()
@@ -744,8 +866,17 @@ class TensionBudgetApp(QMainWindow):
                 pass
         if self._embedded_ble_thread is not None and self._embedded_ble_thread.is_alive():
             self._embedded_ble_thread.join(timeout=2.0)
+        if self._embedded_usb_thread is not None and self._embedded_usb_thread.is_alive():
+            self._embedded_usb_thread.join(timeout=1.5)
+        if self._embedded_usb_ser is not None:
+            try:
+                self._embedded_usb_ser.close()
+            except Exception:
+                pass
         self._embedded_ble_client = None
         self._embedded_ble_thread = None
+        self._embedded_usb_ser = None
+        self._embedded_usb_thread = None
         self._embedded_outlet = None
         self._direct_samples.clear()
 
@@ -850,7 +981,7 @@ class TensionBudgetApp(QMainWindow):
         
         # 1. Acquire sample chunk (drain up to 256 samples per tick to preserve 500 Hz fidelity)
         if self.mode == "live":
-            if self._direct_mode == "ble":
+            if self._direct_mode in ("ble", "usb"):
                 for _ in range(min(256, len(self._direct_samples))):
                     l_val, r_val = self._direct_samples.popleft()
                     chunk_l.append(l_val)

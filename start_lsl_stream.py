@@ -242,6 +242,51 @@ def auto_detect_ports(
     return {"mode": "dual", "left": left_port, "right": right_port, "hints": port_hints}
 
 
+def open_serial_port(
+    port: str,
+    baudrate: int,
+    timeout: float = 0.5,
+    non_resetting: bool = True,
+) -> serial.Serial:
+    """
+    Open a serial port without asserting DTR/RTS when possible so ESP32-C3
+    USB-Serial/JTAG does not get strapped into boot:0x0 (USB_BOOT).
+    """
+    if non_resetting:
+        try:
+            ser = serial.Serial()
+            ser.port = port
+            ser.baudrate = baudrate
+            ser.timeout = timeout
+            ser.dtr = False
+            ser.rts = False
+            ser.open()
+            return ser
+        except TypeError:
+            pass
+    ser = serial.Serial(port, baudrate=baudrate, timeout=timeout)
+    for attr in ("dtr", "rts"):
+        try:
+            setattr(ser, attr, False)
+        except Exception:
+            pass
+    return ser
+
+
+def _recover_from_usb_boot(ser: serial.Serial) -> bytes:
+    """Attempt a flash-boot reset (DTR=0, RTS pulse) if ESP32-C3 is stuck in USB_BOOT."""
+    try:
+        ser.dtr = False
+        ser.rts = True
+        time.sleep(0.1)
+        ser.rts = False
+        time.sleep(1.2)
+        waiting = getattr(ser, "in_waiting", 0) or 128
+        return ser.read(max(waiting, 128))
+    except Exception:
+        return b""
+
+
 def connect_board(
     port: str,
     baudrates: list[int] | None = None,
@@ -249,11 +294,15 @@ def connect_board(
 ) -> tuple[serial.Serial, dict] | None:
     """Connect to an acquisition board on `port`, auto-detecting baudrate & protocol."""
     rates = baudrates or BAUDRATES
+    non_resetting = port_hint == "ESP32-C3" or port_hint is None
     for baud in rates:
         ser = None
         try:
-            ser = serial.Serial(port, baudrate=baud, timeout=0.5)
-            time.sleep(1.2)
+            ser = open_serial_port(port, baudrate=baud, timeout=0.5, non_resetting=non_resetting)
+            if not non_resetting:
+                time.sleep(1.2)
+            else:
+                time.sleep(0.3)
             try:
                 ser.reset_input_buffer()
                 ser.reset_output_buffer()
@@ -271,6 +320,12 @@ def connect_board(
             except Exception:
                 pass
             raw_test = ser.read(max(waiting, 128))
+
+            if b"wait usb download" in raw_test or b"USB_BOOT" in raw_test:
+                print(f"  [WARN] {port} is in ESP32-C3 USB_BOOT download mode; pulsing RTS for flash boot...")
+                raw_test = _recover_from_usb_boot(ser)
+                if b"wait usb download" in raw_test or b"USB_BOOT" in raw_test:
+                    print(f"  [WARN] {port} remained in USB_BOOT! Ensure pin D9 (GPIO9) is not pulled LOW and tap RST.")
 
             # 1. Active Chords binary stream (0xC7 0x7C ...)
             if bytes([SYNC1, SYNC2]) in raw_test:
@@ -364,7 +419,10 @@ def connect_board(
                     return ser, info
 
             ser.close()
-        except Exception:
+        except Exception as e:
+            if "Access is denied" in str(e) or isinstance(e, PermissionError):
+                print(f"  [ERROR] {port} is busy (Access denied). Close Arduino IDE / Serial Monitor and retry.")
+                return None
             if ser is not None:
                 try:
                     ser.close()
@@ -636,19 +694,26 @@ def _run_ble_bridge(args, recorder: DirectCSVRecorder | None = None):
     if not device_address:
         devices = asyncio.run(Chords_BLE.scan_devices(timeout=5.0))
         if not devices:
-            print("\n[ERROR] No compatible BLE devices (TensionBudget-ESP32C3 / NPG) found.")
-            print("   Make sure the ESP32-C3 is powered on and advertising BLE, or pass --ble-address XX:XX:XX:XX:XX:XX")
-            return False
-        print(f"Discovered {len(devices)} BLE device(s):")
-        for i, d in enumerate(devices, start=1):
-            print(f"   [{i}] {d.name} ({d.address})")
-        # Prefer TRAPEZIUS / TensionBudget / ESP32 devices first if multiple exist
-        chosen = next(
-            (d for d in devices if d.name and any(k in d.name.upper() for k in ("TRAPEZIUS", "TENSIONBUDGET", "ESP32", "TB-"))),
-            devices[0],
-        )
-        device_address = chosen.address
-        device_label = f"{chosen.name} ({chosen.address})"
+            cached = Chords_BLE.get_last_device()
+            if cached:
+                device_address = cached["address"]
+                device_label = f"{cached.get('name', 'ESP32-C3')} ({device_address}, cached)"
+                print(f"Notice: BLE scan empty; trying last-known device {device_label}...")
+            else:
+                print("\n[ERROR] No compatible BLE devices (TB-ESP32C3 / TRAPEZIUS_EMG / NPG) found.")
+                print("   Make sure the ESP32-C3 is powered on and advertising BLE, or pass --ble-address XX:XX:XX:XX:XX:XX")
+                return False
+        else:
+            print(f"Discovered {len(devices)} BLE device(s):")
+            for i, d in enumerate(devices, start=1):
+                print(f"   [{i}] {d.name} ({d.address})")
+            # Prefer TRAPEZIUS / TensionBudget / ESP32 devices first if multiple exist
+            chosen = next(
+                (d for d in devices if d.name and any(k in d.name.upper() for k in ("TRAPEZIUS", "TENSIONBUDGET", "ESP32", "TB-"))),
+                devices[0],
+            )
+            device_address = chosen.address
+            device_label = f"{chosen.name} ({chosen.address})"
 
     left_pin = args.pin if args.pin is not None else 0
     right_pin = args.right_pin if args.right_pin is not None else 1

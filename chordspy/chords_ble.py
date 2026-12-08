@@ -6,6 +6,8 @@ unpacks channels, and tracks connection health.
 
 import argparse
 import asyncio
+import json
+from pathlib import Path
 import sys
 import threading
 import time
@@ -20,11 +22,12 @@ class Chords_BLE:
       - NPG-Lite (7B/sample big-endian int16 + 1B counter, 70B = 10 samples)
     """
 
-    DEVICE_NAME_PREFIXES = ("NPG", "TENSIONBUDGET", "TB-ESP32", "ESP32", "TRAPEZIUS")
+    DEVICE_NAME_PREFIXES = ("NPG", "TENSIONBUDGET", "TB-ESP32", "ESP32", "TRAPEZIUS", "TB-")
     DEVICE_NAME_PREFIX = "NPG"
     SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
     DATA_CHAR_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8"
     CONTROL_CHAR_UUID = "0000ff01-0000-1000-8000-00805f9b34fb"
+    CACHE_PATH = Path.home() / ".tensionbudget_ble_cache.json"
 
     # Default packet parameters (auto-adapts on first notification)
     NUM_CHANNELS = 2
@@ -112,6 +115,29 @@ class Chords_BLE:
         if result["error"] is not None:
             raise result["error"]
         return result["devices"]
+
+    @classmethod
+    def save_last_device(cls, address: str, name: str | None = None):
+        """Persist last successfully connected BLE address for next-day fallback."""
+        try:
+            cls.CACHE_PATH.write_text(
+                json.dumps({"address": address, "name": name or "ESP32-C3"}, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    @classmethod
+    def get_last_device(cls) -> dict | None:
+        """Return cached {'address', 'name'} from last BLE connection, or None."""
+        try:
+            if cls.CACHE_PATH.exists():
+                data = json.loads(cls.CACHE_PATH.read_text(encoding="utf-8"))
+                if data.get("address"):
+                    return data
+        except Exception:
+            pass
+        return None
 
     def _infer_packet_layout(self, pkt_len: int):
         """
@@ -248,6 +274,7 @@ class Chords_BLE:
                 return False
 
             print(f"Connected to {device_address}", flush=True)
+            self.save_last_device(device_address, getattr(self.client, "name", None))
             self.connection_event.set()
 
             self.last_received_time = time.time()

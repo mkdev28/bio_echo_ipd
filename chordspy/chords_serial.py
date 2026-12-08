@@ -124,7 +124,16 @@ class Chords_USB:
         serial boards (e.g. ESP32-C3).
         """
         try:
-            self.ser = serial.Serial(port, baudrate=baudrate, timeout=timeout)   # Initialize serial connection
+            try:
+                self.ser = serial.Serial()
+                self.ser.port = port
+                self.ser.baudrate = baudrate
+                self.ser.timeout = timeout
+                self.ser.dtr = False
+                self.ser.rts = False
+                self.ser.open()
+            except TypeError:
+                self.ser = serial.Serial(port, baudrate=baudrate, timeout=timeout)
             retry_counter = 0
             response = None
 
