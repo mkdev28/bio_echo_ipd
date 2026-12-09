@@ -3,228 +3,425 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TensionBudget Web Demo — BLE + Pyodide Pipeline</title>
+  <title>BioEcho — Wireless Bilateral sEMG Monitor</title>
   <link rel="stylesheet" href="index.css">
-  <style>
-    .demo-badge { background: rgba(188,19,254,0.18); border: 1px solid #bc13fe; color: #e879f9; padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; }
-    .lag-badge { background: rgba(245,158,11,0.18); border: 1px solid #f59e0b; color: #fbbf24; padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; display: none; }
-    .lag-badge.active { display: inline-block; }
-    .file-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
-    .epoch-table-wrap { overflow-x: auto; margin-top: 12px; }
-    table.epoch-table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 0.78rem; }
-    table.epoch-table th, table.epoch-table td { border-bottom: 1px solid rgba(255,255,255,0.08); padding: 6px 8px; text-align: left; }
-    table.epoch-table th { color: var(--neon-cyan); }
-    select, input[type="number"], input[type="file"] { background: rgba(15,23,42,0.9); color: #f8fafc; border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; padding: 8px 10px; }
-  </style>
 </head>
 <body>
-  <header>
-    <div class="brand-section">
-      <h1>⚡ TensionBudget Mobile Web Demo</h1>
-      <p class="brand-subtitle">Layer 4: Web Bluetooth Protocol v1 + Pyodide (&ge; 0.27.5)</p>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand-title">
+        <span class="brand-mark">B</span>
+        <div>
+          <h1>BioEcho</h1>
+          <div class="brand-subtitle">Wireless Bilateral Upper-Trapezius sEMG Monitor</div>
+        </div>
+      </div>
+      <div class="header-pills">
+        <span class="pill pill-demo" id="badge-demo-mode">DEMO MODE (60s epochs)</span>
+        <span class="pill pill-lag" id="badge-processing-lag">PROCESSING LAG</span>
+        <span class="pill" id="status-puck">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-label">DSP Loading (BLE ready now)</span>
+        </span>
+      </div>
+    </header>
+
+    <div class="layout-grid">
+      <!-- User Account & Saved Thresholds Card (Local in Stage A, Supabase Auth in Stage B) -->
+      <section class="card span-full" id="deck-account">
+        <div class="account-summary">
+          <div>
+            <div class="card-title">User Account &amp; Thresholds</div>
+            <div class="card-sub" id="account-status-text">
+              Sign in or create a local profile to save calibration thresholds &amp; past sessions.
+            </div>
+          </div>
+          <div class="btn-row">
+            <span class="pill" id="cloud-auth-badge">Not Signed In</span>
+            <button id="btn-toggle-history" class="btn-sm" type="button">Past Sessions (<span id="lbl-history-count">0</span>)</button>
+            <button id="btn-logout" class="btn-sm hidden" type="button">Switch User</button>
+          </div>
+        </div>
+
+        <form id="account-form" class="account-form">
+          <div class="field">
+            <label for="inp-username">Username</label>
+            <input id="inp-username" type="text" placeholder="e.g. Vatsal, Mohit, or DemoUser" autocomplete="username" required>
+          </div>
+          <div class="field">
+            <label for="inp-password">Password</label>
+            <input id="inp-password" type="password" placeholder="Account password" autocomplete="current-password">
+          </div>
+          <div class="btn-row">
+            <button id="btn-login" class="btn-primary" type="submit">Sign In</button>
+            <button id="btn-register" type="button">Create Account</button>
+            <button id="btn-guest-login" type="button">DemoUser</button>
+          </div>
+        </form>
+
+        <details id="register-extra-details" style="margin-top:8px;">
+          <summary style="font-size:0.8rem; color:var(--text-muted); font-weight:600; cursor:pointer;">Optional Profile Info (for Create Account)</summary>
+          <div class="field-row" style="margin-top:8px;">
+            <div class="field" style="max-width:150px;">
+              <label for="inp-birth-date">Birth Date</label>
+              <input id="inp-birth-date" type="date" value="2005-01-01">
+            </div>
+            <div class="field" style="max-width:110px;">
+              <label for="inp-gender">Sex</label>
+              <select id="inp-gender">
+                <option value="M">M</option>
+                <option value="F">F</option>
+                <option value="Unknown" selected>Unknown</option>
+              </select>
+            </div>
+            <div class="field" style="max-width:110px;">
+              <label for="inp-weight">Weight (kg)</label>
+              <input id="inp-weight" type="number" step="0.5" placeholder="65">
+            </div>
+            <div class="field" style="max-width:110px;">
+              <label for="inp-height">Height (cm)</label>
+              <input id="inp-height" type="number" step="0.5" placeholder="172">
+            </div>
+          </div>
+        </details>
+
+        <div id="saved-threshold-bar" class="field-row hidden">
+          <span class="pill pill-live" id="lbl-saved-thresholds">Saved Thresholds: -</span>
+          <button id="btn-load-thresholds" class="btn-sm btn-primary" type="button">Load Saved Thresholds</button>
+        </div>
+
+        <div id="history-drawer" class="hidden" style="margin-top:12px;">
+          <div class="card-head" style="margin-bottom:8px;">
+            <div class="card-sub">Past Sessions &amp; Calibration History (Cloud + Local):</div>
+            <button id="btn-refresh-history" class="btn-sm hidden" type="button">Refresh from Cloud</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="tbl-history">
+              <thead>
+                <tr><th>Source</th><th>Session</th><th>Date</th><th>Epochs</th><th>Avg Composite</th><th>Calib L / R</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Left Column Top: BLE Sensor Connector & Auto-Reconnect -->
+      <section class="card" id="deck-ble">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Wireless Sensor Link</div>
+            <div class="card-sub" id="lbl-ble-mtu">MTU: - | Batch N: 10 | Mode: -</div>
+          </div>
+          <span class="pill" id="ble-conn-badge">DISCONNECTED</span>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-ble-connect" class="btn-primary" type="button">Connect BioEcho Sensor</button>
+          <button id="btn-ble-reconnect" type="button" disabled>Reconnect</button>
+          <button id="btn-ble-start" class="btn-success" type="button" disabled>Start Live</button>
+          <button id="btn-ble-stop" class="btn-danger" type="button" disabled>Stop &amp; Finish</button>
+        </div>
+
+        <div class="notice-banner" id="reconnect-banner">
+          <span id="reconnect-banner-text">Connection lost — auto-reconnecting...</span>
+          <button id="btn-cancel-reconnect" class="btn-sm" type="button">Cancel Retry</button>
+        </div>
+
+        <div class="field-row">
+          <div class="field" style="max-width:110px;">
+            <label for="inp-ble-batch">Batch N (1–59)</label>
+            <input type="number" id="inp-ble-batch" min="1" max="59" value="10">
+          </div>
+          <button id="btn-ble-set-batch" class="btn-sm" type="button" style="margin-top:18px;" disabled>Apply Batch N</button>
+          <button id="btn-ble-journal" class="btn-sm" type="button" style="margin-top:18px;" disabled>Save Raw Journal</button>
+        </div>
+
+        <div class="stat-grid">
+          <div class="stat-box">
+            <div class="stat-label">Link Rate</div>
+            <div class="stat-val" id="ble-rate">0.0 pkt/s | 0 Hz</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Packet Gaps</div>
+            <div class="stat-val" id="ble-gaps">0 / 0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Battery / Epoch</div>
+            <div class="stat-val" id="ble-battery">- | OK</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column Top: Guided Calibration -->
+      <section class="card" id="deck-calibration">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Bilateral Shrug Calibration (5s)</div>
+            <div class="card-sub">Normalizes Left &amp; Right muscles into %RVE</div>
+          </div>
+          <span class="pill" id="calib-status-badge">Not Calibrated</span>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-start-calib" class="btn-primary" type="button" disabled>Start 5s Shrug Calibration</button>
+          <button id="btn-apply-manual-calib" class="btn-sm" type="button">Apply Manual Values</button>
+        </div>
+
+        <div class="calib-progress" id="calib-progress-wrap">
+          <div class="card-sub" id="calib-countdown-text">Shrug both shoulders firmly: 5.0s left</div>
+          <div class="meter-track" style="margin-top:6px;">
+            <div class="meter-fill" id="calib-progress-bar" style="background:#2563eb;"></div>
+          </div>
+        </div>
+
+        <div class="notice-banner" id="calib-warning-banner">
+          <span id="calib-warning-text"></span>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="inp-calib-l">Calib L (0.1 mV RMS)</label>
+            <input type="number" id="inp-calib-l" step="any" value="191.1143586078444">
+          </div>
+          <div class="field">
+            <label for="inp-calib-r">Calib R (0.1 mV RMS)</label>
+            <input type="number" id="inp-calib-r" step="any" value="386.5550354592249">
+          </div>
+        </div>
+      </section>
+
+      <!-- Left Column Main: Real-Time Waveforms -->
+      <section class="card" id="deck-visualizer">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Live Bilateral sEMG</div>
+            <div class="card-sub" id="lbl-stream-pipeline">Waiting for stream...</div>
+          </div>
+          <span class="pill" id="val-notch-status">20–240 Hz Bandpass</span>
+        </div>
+
+        <div class="wave-block">
+          <div class="wave-meta left">
+            <span>Left Trapezius (D0)</span>
+            <span id="lbl-left-rms">%RVE: 0.0%</span>
+          </div>
+          <div class="wave-canvas-wrap">
+            <canvas id="canvas-left"></canvas>
+          </div>
+        </div>
+
+        <div class="wave-block">
+          <div class="wave-meta right">
+            <span>Right Trapezius (D1)</span>
+            <span id="lbl-right-rms">%RVE: 0.0%</span>
+          </div>
+          <div class="wave-canvas-wrap">
+            <canvas id="canvas-right"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column Main: Live Tension & Fatigue Metrics -->
+      <section class="card" id="deck-live-metrics">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Live Surveillance Metrics</div>
+            <div class="card-sub" id="val-stream-status">READY</div>
+          </div>
+          <span class="pill">Epochs: <strong id="val-epochs-count">0</strong></span>
+        </div>
+
+        <div class="gauge-box">
+          <div class="gauge-head">
+            <span class="stat-label">Composite Tension Gauge [0.00 – 3.25]</span>
+            <span class="gauge-score" id="m-composite">0.00</span>
+          </div>
+          <div class="meter-track">
+            <div class="meter-fill" id="composite-meter-fill"></div>
+          </div>
+        </div>
+
+        <div class="stat-grid">
+          <div class="stat-box">
+            <div class="stat-label">EIndex Live (L / R)</div>
+            <div class="stat-val" id="m-eindex">0.00 / 0.00</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Short-SUMA Penalty</div>
+            <div class="stat-val" id="m-suma">0.00 / 0.00</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Asymmetry (AI)</div>
+            <div class="stat-val" id="m-ai">0.00</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Rest Gaps (L / R)</div>
+            <div class="stat-val" id="m-gaps">0 / 0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">MDF Slope (L / R)</div>
+            <div class="stat-val" id="m-slope">- / -</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Samples / DSP Lag</div>
+            <div class="stat-val" id="val-samples-latency">0 | 0.0 ms</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Stage C: Preliminary Strain Prediction Card (Informational-Only) -->
+      <section class="card span-full" id="deck-predictor">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Preliminary Strain Forecast</div>
+            <div class="card-sub" id="pred-disclaimer">Preliminary: model trained on earlier hardware</div>
+          </div>
+          <span class="pill" id="pred-status-badge">Collecting Data (0/2 epochs)</span>
+        </div>
+        <div class="stat-grid cols-3" style="margin-top:0;">
+          <div class="stat-box">
+            <div class="stat-label">Predicted Strain (CR-10)</div>
+            <div class="stat-val" id="pred-strain-mu">Collecting data...</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Uncertainty (&plusmn;1&sigma; / 95% CI)</div>
+            <div class="stat-val" id="pred-interval">-</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">P(Strain &ge; 4.0)</div>
+            <div class="stat-val" id="pred-prob-high">-</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Completed 60s Epochs Table -->
+      <section class="card span-full" id="deck-epochs">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Completed Epochs (38-Column Clinical Features)</div>
+            <div class="card-sub">Captured at 60 s intervals (Demo Mode) with optional Borg CR-10 strain</div>
+          </div>
+          <div class="btn-row">
+            <span class="pill" id="cloud-upload-status">Cloud: Not Uploaded</span>
+            <button id="btn-cloud-upload" class="btn-sm" type="button" disabled>Upload / Retry Cloud</button>
+            <button id="btn-dl-features" class="btn-sm btn-primary" type="button" disabled>Download _features.csv</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="tbl-epochs">
+            <thead>
+              <tr>
+                <th>#</th><th>Min</th><th>Status</th><th>Composite</th><th>EI_L</th><th>EI_R</th>
+                <th>Cum_L</th><th>Cum_R</th><th>SUMA_L</th><th>SUMA_R</th>
+                <th>Gap/m L</th><th>Gap/m R</th><th>AI</th><th>MDF_L</th><th>MDF_R</th><th>Borg</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Collapsible CSV Replay & Simulator -->
+      <details class="card span-full" id="deck-replay">
+        <summary>
+          <span>Offline CSV Replay &amp; 500 Hz Simulator</span>
+          <span class="pill" id="val-replay-progress">0 / 0</span>
+        </summary>
+        <div class="field-row">
+          <div class="field">
+            <label for="inp-replay-csv">Raw CSV File</label>
+            <input type="file" id="inp-replay-csv" accept=".csv">
+          </div>
+          <div class="field" style="max-width:170px;">
+            <label for="sel-epoch-sec">Epoch Duration</label>
+            <select id="sel-epoch-sec">
+              <option value="60" selected>60 s (Demo)</option>
+              <option value="300">300 s (Prod Parity)</option>
+            </select>
+          </div>
+          <div class="field" style="max-width:170px;">
+            <label for="sel-replay-speed">Replay Speed</label>
+            <select id="sel-replay-speed">
+              <option value="1">1x Real-Time (500 Hz)</option>
+              <option value="10" selected>10x Fast Replay</option>
+            </select>
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top:10px;">
+          <button id="btn-start-replay" class="btn-success" type="button" disabled>Start CSV Replay</button>
+          <button id="btn-fast-parity" type="button" disabled>Run Batch Parity</button>
+          <button id="btn-simulate-stream" type="button" disabled>Sim 500 Hz</button>
+          <button id="btn-stop-stream" class="btn-danger" type="button" disabled>Stop Replay / Sim</button>
+        </div>
+      </details>
+
+      <!-- Collapsible Runtime Diagnostics & Benchmark (keeps test_browser_pyodide_parity.py hooks) -->
+      <details class="card span-full" id="deck-dsp-engine">
+        <summary>
+          <span>Engine Diagnostics, Logs &amp; Latency Benchmark</span>
+          <span class="pill">Pyodide v0.27.5</span>
+        </summary>
+        <div class="stat-grid cols-3" style="margin-top:0;">
+          <div class="stat-box"><div class="stat-label">Cold Start</div><div class="stat-val" id="val-cold-start">- ms</div></div>
+          <div class="stat-box"><div class="stat-label">Last Batch / Queue</div><div class="stat-val" id="val-live-latency">0.0 ms (q=0)</div></div>
+          <div class="stat-box"><div class="stat-label">Samples Processed</div><div class="stat-val" id="val-samples-proc">0</div></div>
+          <div class="stat-box"><div class="stat-label">10-Sample (Mean/P95/Max)</div><div class="stat-val" id="bench-10">-</div></div>
+          <div class="stat-box"><div class="stat-label">25-Sample (Mean/P95/Max)</div><div class="stat-val" id="bench-25">-</div></div>
+          <div class="stat-box"><div class="stat-label">Bench Cold Start</div><div class="stat-val" id="bench-cold">-</div></div>
+        </div>
+        <div class="btn-row" style="margin-top:10px;">
+          <button id="btn-run-benchmark" class="btn-sm" type="button" disabled>Run 10 &amp; 25 Sample Benchmark</button>
+        </div>
+        <div class="progress-track" id="benchmark-progress-track">
+          <div class="progress-bar" id="benchmark-progress-bar"></div>
+        </div>
+        <div class="log-box" id="log-terminal">[System] Initializing BioEcho DSP engine in background...</div>
+      </details>
     </div>
-    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-      <span class="demo-badge" id="badge-demo-mode">DEMO MODE (60s epochs)</span>
-      <span class="lag-badge" id="badge-processing-lag">⚠ PROCESSING LAG</span>
-      <div class="status-puck" id="status-puck">
-        <span class="pulse-dot" id="status-dot"></span>
-        <span id="status-label">Wasm Engine Booting...</span>
+  </div>
+
+  <!-- Non-Blocking Borg CR-10 Modal -->
+  <div class="modal-backdrop" id="borg-modal" role="dialog" aria-modal="true" aria-labelledby="borg-modal-title">
+    <div class="modal-card">
+      <div class="card-title" id="borg-modal-title">Epoch #<span id="borg-epoch-num">1</span> Complete — Perceived Strain (Borg CR-10)</div>
+      <div class="card-sub">Recording continues in the background. Rate shoulder discomfort (0 = none, 10 = maximal) or skip.</div>
+
+      <div class="borg-grid" id="borg-quick-grid">
+        <button type="button" class="borg-btn" data-val="0">0</button>
+        <button type="button" class="borg-btn" data-val="1">1</button>
+        <button type="button" class="borg-btn" data-val="2">2</button>
+        <button type="button" class="borg-btn" data-val="3">3</button>
+        <button type="button" class="borg-btn" data-val="4">4</button>
+        <button type="button" class="borg-btn" data-val="5">5</button>
+        <button type="button" class="borg-btn" data-val="6">6</button>
+        <button type="button" class="borg-btn" data-val="7">7</button>
+        <button type="button" class="borg-btn" data-val="8">8</button>
+        <button type="button" class="borg-btn" data-val="9">9</button>
+        <button type="button" class="borg-btn" data-val="10">10</button>
+        <button type="button" class="borg-btn" data-val="0.5">0.5</button>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="borg-slider">Fine Selection: <strong id="borg-selected-label">3.0</strong></label>
+          <input type="range" id="borg-slider" min="0" max="10" step="0.5" value="3">
+        </div>
+      </div>
+
+      <div class="btn-row" style="margin-top:14px; justify-content:flex-end;">
+        <button id="btn-borg-skip" type="button">Skip Rating</button>
+        <button id="btn-borg-submit" class="btn-primary" type="button">Save Rating</button>
       </div>
     </div>
-  </header>
-
-  <main>
-    <!-- Layer 4 Web Bluetooth Connector Deck -->
-    <section class="glass-panel" id="deck-ble">
-      <div class="panel-header">
-        <h2 class="panel-title">📡 Web Bluetooth Connector (XIAO ESP32-C3)</h2>
-        <span class="badge badge-emerald" id="ble-conn-badge">DISCONNECTED</span>
-      </div>
-      <div class="button-group">
-        <button id="btn-ble-connect" class="btn-neon btn-emerald" disabled>📡 Connect BLE</button>
-        <button id="btn-ble-reconnect" class="btn-neon btn-cyan" disabled>🔄 Reconnect</button>
-        <button id="btn-ble-start" class="btn-neon btn-cyan" disabled>▶ START</button>
-        <button id="btn-ble-stop" class="btn-neon btn-disabled" disabled>■ STOP</button>
-        <button id="btn-ble-journal" class="btn-neon btn-purple" disabled>💾 Raw Journal</button>
-      </div>
-      <div class="file-row" style="margin-top: 10px;">
-        <label>Batch N:
-          <input type="number" id="inp-ble-batch" min="1" max="59" value="10" style="width:72px;">
-        </label>
-        <button id="btn-ble-set-batch" class="btn-neon btn-cyan" style="padding:8px 12px;" disabled>Set Batch N</button>
-        <span style="font-size:0.8rem; color:var(--text-muted);" id="lbl-ble-mtu">MTU: - | Mode: -</span>
-      </div>
-      <div class="telemetry-grid">
-        <div class="stat-card">
-          <div class="stat-label">Packet / Sample Rate</div>
-          <div class="stat-value cyan" id="ble-rate">0.0 pkt/s | 0 Hz</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Gaps / Missing Samples</div>
-          <div class="stat-value purple" id="ble-gaps">0 / 0</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Battery / Epoch Health</div>
-          <div class="stat-value emerald" id="ble-battery">- | OK</div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Layer 3 CSV Replay & Calibration Deck -->
-    <section class="glass-panel" id="deck-replay">
-      <div class="panel-header">
-        <h2 class="panel-title">📼 Recorded Raw CSV Replay (1x / 10x)</h2>
-        <span class="badge badge-cyan">Fallback / Parity</span>
-      </div>
-      <div class="file-row">
-        <input type="file" id="inp-replay-csv" accept=".csv">
-        <label>Epoch (s):
-          <select id="sel-epoch-sec">
-            <option value="60" selected>60 s (Demo)</option>
-            <option value="300">300 s (Prod Parity)</option>
-          </select>
-        </label>
-        <label>Speed:
-          <select id="sel-replay-speed">
-            <option value="1">1x Real-Time (500 Hz)</option>
-            <option value="10" selected>10x Fast Replay</option>
-          </select>
-        </label>
-      </div>
-      <div class="file-row">
-        <label>Calib L: <input type="number" id="inp-calib-l" step="any" value="191.1143586078444" style="width:130px;"></label>
-        <label>Calib R: <input type="number" id="inp-calib-r" step="any" value="386.5550354592249" style="width:130px;"></label>
-      </div>
-      <div class="button-group">
-        <button id="btn-start-replay" class="btn-neon btn-emerald" disabled>▶ Start CSV Replay</button>
-        <button id="btn-fast-parity" class="btn-neon btn-purple" disabled>⚡ Run Batch Parity</button>
-        <button id="btn-simulate-stream" class="btn-neon btn-cyan" disabled>▶ Sim 500Hz</button>
-        <button id="btn-stop-stream" class="btn-neon btn-disabled" disabled>■ Stop</button>
-      </div>
-      <div class="telemetry-grid">
-        <div class="stat-card">
-          <div class="stat-label">Replay Progress</div>
-          <div class="stat-value cyan" id="val-replay-progress">0 / 0</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Epochs Completed</div>
-          <div class="stat-value purple" id="val-epochs-count">0</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Stream Status</div>
-          <div class="stat-value emerald" id="val-stream-status">READY</div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Pyodide Wasm DSP Execution Deck -->
-    <section class="glass-panel full-width" id="deck-dsp-engine">
-      <div class="panel-header">
-        <h2 class="panel-title">🧠 Pyodide Wasm DSP Runtime</h2>
-        <span class="badge badge-purple" id="badge-pyodide-ver">Pyodide v0.27.5</span>
-      </div>
-      <div class="telemetry-grid">
-        <div class="stat-card">
-          <div class="stat-label">Cold Start Time</div>
-          <div class="stat-value cyan" id="val-cold-start">- ms</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Last Batch Latency / Queue</div>
-          <div class="stat-value purple" id="val-live-latency">0.0 ms (q=0)</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Samples Processed</div>
-          <div class="stat-value emerald" id="val-samples-proc">0</div>
-        </div>
-      </div>
-      <div id="terminal-container">
-        <div class="log-terminal" id="log-terminal">
-          [System Initialization] Booting Pyodide >= 0.27.5 worker...
-        </div>
-      </div>
-    </section>
-
-    <!-- Live Analytics Preview (EpochRunner Live Metrics) -->
-    <section class="glass-panel full-width" id="deck-live-metrics">
-      <div class="panel-header">
-        <h2 class="panel-title">📊 Live Pipeline Output (Unmodified <code>chordspy.tensionbudget</code>)</h2>
-        <span class="badge badge-emerald" id="val-notch-status">Notch: Desktop Live Parity</span>
-      </div>
-      <div class="telemetry-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));">
-        <div class="stat-card"><div class="stat-label">Composite (Display [0..3.25])</div><div class="stat-value cyan" id="m-composite">0.00</div></div>
-        <div class="stat-card"><div class="stat-label">EIndex Live (L / R)</div><div class="stat-value purple" id="m-eindex">0.00 / 0.00</div></div>
-        <div class="stat-card"><div class="stat-label">Short-SUMA Penalty (L / R)</div><div class="stat-value" id="m-suma">0.00 / 0.00</div></div>
-        <div class="stat-card"><div class="stat-label">Asymmetry Index (AI)</div><div class="stat-value emerald" id="m-ai">0.00</div></div>
-        <div class="stat-card"><div class="stat-label">Gaps (L / R)</div><div class="stat-value" id="m-gaps">0 / 0</div></div>
-        <div class="stat-card"><div class="stat-label">MDF Slope Hz/min (L / R)</div><div class="stat-value" id="m-slope">- / -</div></div>
-      </div>
-    </section>
-
-    <!-- Real-Time Dual Channel Visualizer -->
-    <section class="glass-panel full-width" id="deck-visualizer">
-      <div class="panel-header">
-        <h2 class="panel-title">📈 Real-Time Filtered sEMG (Left vs. Right)</h2>
-        <span class="badge badge-emerald">20–240 Hz Bandpass</span>
-      </div>
-      <div style="display: flex; justify-content: space-between; margin-top: 0.5rem; color: var(--neon-cyan); font-family: var(--font-mono); font-size: 0.85rem;">
-        <span>CHANNEL 0 (LEFT TRAPEZIUS)</span>
-        <span id="lbl-left-rms">%RVE: 0.0%</span>
-      </div>
-      <div class="canvas-container">
-        <canvas id="canvas-left" width="1300" height="150"></canvas>
-      </div>
-      <div style="display: flex; justify-content: space-between; margin-top: 1.2rem; color: var(--neon-purple); font-family: var(--font-mono); font-size: 0.85rem;">
-        <span>CHANNEL 1 (RIGHT TRAPEZIUS)</span>
-        <span id="lbl-right-rms">%RVE: 0.0%</span>
-      </div>
-      <div class="canvas-container">
-        <canvas id="canvas-right" width="1300" height="150"></canvas>
-      </div>
-    </section>
-
-    <!-- 38-Column Epoch Output Table -->
-    <section class="glass-panel full-width" id="deck-epochs">
-      <div class="panel-header">
-        <h2 class="panel-title">🧾 Completed 38-Column Epoch Rows</h2>
-        <button id="btn-dl-features" class="btn-neon btn-cyan" style="padding:6px 12px; font-size:0.8rem;">📥 Download _features.csv</button>
-      </div>
-      <div class="epoch-table-wrap">
-        <table class="epoch-table" id="tbl-epochs">
-          <thead>
-            <tr>
-              <th>#</th><th>Min</th><th>Status</th><th>Composite</th><th>EI_L</th><th>EI_R</th>
-              <th>Cum_L</th><th>Cum_R</th><th>SUMA_L</th><th>SUMA_R</th>
-              <th>Gap/m L</th><th>Gap/m R</th><th>AI</th><th>MDF_L</th><th>MDF_R</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- Chunk Latency Benchmark (10 & 25 Samples) -->
-    <section class="glass-panel full-width" id="deck-benchmark">
-      <div class="panel-header">
-        <h2 class="panel-title">🚀 Phone / Desktop Chunk Latency Benchmark (10 &amp; 25 Samples)</h2>
-        <span class="badge badge-cyan">Layer 3 Step 7</span>
-      </div>
-      <div class="button-group">
-        <button id="btn-run-benchmark" class="btn-neon btn-purple" disabled>⚡ Run 10 &amp; 25 Sample Benchmark</button>
-      </div>
-      <div class="progress-track" id="benchmark-progress-track">
-        <div class="progress-bar" id="benchmark-progress-bar"></div>
-      </div>
-      <div class="telemetry-grid" id="benchmark-results" style="grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin-top: 1.2rem;">
-        <div class="stat-card"><div class="stat-label">10-Sample (Mean/P95/Max)</div><div class="stat-value cyan" id="bench-10">-</div></div>
-        <div class="stat-card"><div class="stat-label">25-Sample (Mean/P95/Max)</div><div class="stat-value purple" id="bench-25">-</div></div>
-        <div class="stat-card"><div class="stat-label">Cold Start</div><div class="stat-value emerald" id="bench-cold">-</div></div>
-      </div>
-    </section>
-  </main>
+  </div>
 
   <script src="demo_config.js"></script>
   <script src="ble_parser.js"></script>
   <script src="ble_transport.js"></script>
+  <script src="cloud_client.js"></script>
+  <script src="predictor.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

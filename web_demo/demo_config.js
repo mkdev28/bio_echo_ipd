@@ -20,18 +20,24 @@ window.TB_DEMO_CONFIG = {
   // Pyodide >= 0.27.0 required for NumPy 2.x (np.trapezoid in spectral.py)
   PYODIDE_INDEX_URL: "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/",
 
-  // Cloud defaults
+  // Brand & Cloud defaults
+  BRAND_NAME: "BioEcho",
   CLOUD_USER_NAME: "DemoUser",
   CLOUD_MODE: "web_ble",
   CLOUD_PROCESSING_VERSION: "web_ble_demo_v1",
   SUPABASE_EDGE_URL: "https://khsrpxzckidhmzdpihfu.supabase.co/functions/v1/ingest-session",
+  SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imtoc3JweHpja2lkaG16ZHBpaGZ1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU5MDcwMzEsImV4cCI6MjEwMTQ4MzAzMX0.JZPqjksQuXOPlQDwTDBuMEKciXE4dWrdr0hQt1qGyaA",
 
-  // Calibration thresholds (A14: set SHORTED_NOISE_RMS_* from Layer 2C bench test)
-  SHORTED_NOISE_RMS_LEFT: null,
-  SHORTED_NOISE_RMS_RIGHT: null,
+  // Calibration thresholds (Layer 2C shorted-input bench values, 0.1 mV units)
+  SHORTED_NOISE_RMS_LEFT: 30.45,
+  SHORTED_NOISE_RMS_RIGHT: 26.43,
   CALIBRATION_MIN_NOISE_RATIO: 10.0,
-  MIN_CALIBRATION_REF_RMS: 10.0,     // Fallback floor (0.1 mV units) until Layer 2C values set
+  MIN_CALIBRATION_REF_RMS: 10.0,     // Fallback floor (1.0 mV)
   CLIP_CEIL_DECI_MV: 28000,          // ~2.8 V practical linear ADC ceiling
+
+  // BLE auto-reconnect settings (silent multi-attempt recovery on slight movement)
+  BLE_AUTO_RECONNECT: true,
+  BLE_RECONNECT_DELAYS_MS: [500, 1000, 1500, 2000, 2500, 3000, 4000, 5000],
 
   // Live UI & replay defaults (A8: live snapshot cadence = 1000 ms)
   LIVE_WAVEFORM_SAMPLES: 650,
